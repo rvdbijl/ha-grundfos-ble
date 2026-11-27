@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
 import time
@@ -53,6 +53,10 @@ from grundfos_ble import (
     UserSetpoint,
     parse_advertisement,
 )
+from grundfos_ble.exceptions import ObjectVersionError
+from grundfos_ble.genibus.objects import read_f32
+from grundfos_ble.pump import decode_measurements
+from grundfos_ble.registry.alpha2go import MOTOR_STATE, PROCESS_VALUES
 
 from .const import (
     ADVERT_STALE_SECONDS,
@@ -426,6 +430,26 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         self._record_success()
         return data
 
+    async def _read_measurements(self, pump: GrundfosPump) -> Measurements:
+        """Decode the two motor-record versions observed on ALPHA 15-58 family 52/7."""
+        adv = self.advertisement
+        if adv is None or (adv.family, adv.type) != (52, 7):
+            return await pump.read_measurements()
+        process = await pump.get_object(PROCESS_VALUES)
+        motor = await pump.get_object(replace(MOTOR_STATE, version=None))
+        if motor.header.version == 3:
+            return decode_measurements(process.data, motor.data)
+        if motor.header.version != 2:
+            raise ObjectVersionError(motor.header.type, 3, motor.header.version)
+        # Only power and speed have been verified for this older motor layout.
+        values = decode_measurements(process.data, b"")
+        return replace(
+            values,
+            power_w=read_f32(motor.data, 12),
+            speed_rpm=read_f32(motor.data, 20),
+            raw_motor_state=motor.data,
+        )
+
     async def _read(self, pump: GrundfosPump) -> PumpData:
         """Read the measurements, then whatever optional objects can be had.
 
@@ -433,7 +457,9 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         brings the link up once more and goes on from the object that failed; an object that
         stays silent on the fresh link is skipped for 1, 2, 4 ... 32 polls.
         """
-        data = PumpData(measurements=await pump.read_measurements(), polled_at=time.monotonic())
+        data = PumpData(
+            measurements=await self._read_measurements(pump), polled_at=time.monotonic()
+        )
         read: set[str] = set()
 
         async def operation() -> None:
