@@ -30,7 +30,12 @@ from .coordinator import GrundfosConfigEntry, GrundfosCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.SELECT]
+PLATFORMS: list[Platform] = [
+    Platform.BINARY_SENSOR,
+    Platform.SENSOR,
+    Platform.SELECT,
+    Platform.NUMBER,
+]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:

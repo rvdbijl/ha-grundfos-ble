@@ -8,7 +8,14 @@ import math
 
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-from grundfos_ble import ControlMode, GrundfosPump, ObjectError, OperationMode, OperationState
+from grundfos_ble import (
+    ControlMode,
+    FactoryLimits,
+    GrundfosPump,
+    ObjectError,
+    OperationMode,
+    OperationState,
+)
 from grundfos_ble.genibus import objects
 from grundfos_ble.genibus.objects import ObjectRef
 from grundfos_ble.genibus.telegram import Telegram
@@ -60,7 +67,7 @@ async def _schedule(pump: GrundfosPump) -> bytes:
 
 async def apply_setting(
     pump: GrundfosPump, mode: ControlMode, value: float | None
-) -> OperationState:
+) -> tuple[OperationState, FactoryLimits]:
     """Change one setting and confirm it on the pump; never repeat a SET on timeout."""
     if mode not in MODES.values():
         raise ServiceValidationError("Unsupported pump control mode")
@@ -68,7 +75,7 @@ async def apply_setting(
     limits = await pump.read_factory_limits(mode)
     before = await _priority(pump)
     if value is None and before.control_mode == mode:
-        return before
+        return before, limits
     if before.control_source != alpha2go.ControlSource.LOCAL:
         raise ServiceValidationError(
             "Changing settings requires the pump to be under local control"
@@ -108,7 +115,7 @@ async def apply_setting(
             wire is None
             or (actual.setpoint is not None and math.isclose(actual.setpoint, wire, rel_tol=1e-5))
         ):
-            return actual
+            return actual, limits
     raise HomeAssistantError(
         f"Pump did not confirm the request. Reported mode {actual.control_mode}, "
         f"setpoint {actual.setpoint_display}"

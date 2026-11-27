@@ -6,6 +6,10 @@ Notable changes, newest first. The format follows
 
 ## [Unreleased]
 
+### RW fork 0.3.1b2
+
+- Added a Target setpoint number control to each ALPHA HWR device page. Its unit and limits follow the active mode.
+
 ### RW fork 0.3.1b1
 
 - Added an ALPHA HWR mode selector and a setpoint action for constant speed, constant

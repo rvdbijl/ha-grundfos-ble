@@ -336,6 +336,11 @@
         "name": "Minimum flow limiter"
       }
     },
+    "number": {
+      "target_setpoint": {
+        "name": "Target setpoint"
+      }
+    },
     "select": {
       "requested_control_mode": {
         "name": "Requested control mode",

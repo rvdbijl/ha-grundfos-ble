@@ -50,7 +50,7 @@ def sent(pump):
 
 async def test_switch_mode_preserves_run_state_and_stored_target():
     pump = control_pump(operation(PRESSURE), operation(SPEED))
-    actual = await apply_setting(pump, SPEED, None)
+    actual, _ = await apply_setting(pump, SPEED, None)
     assert actual.control_mode == SPEED
     assert sent(pump) == [bytes.fromhex("0a 90 56 00 0a 01 2f 01 00 00 07 00 06 02 7fffffff")]
 
@@ -61,7 +61,7 @@ async def test_switch_mode_preserves_run_state_and_stored_target():
 )
 async def test_setpoint_preserves_stopped_pump_and_schedule(mode, value, wire):
     pump = control_pump(operation(mode), operation(mode, wire))
-    actual = await apply_setting(pump, mode, value)
+    actual, _ = await apply_setting(pump, mode, value)
     assert actual.setpoint == pytest.approx(wire)
     assert sent(pump) == [
         bytes.fromhex("0a 90 56 00 06 01 2f 01 00 00 07 00 01")
@@ -156,6 +156,7 @@ async def test_ha_controls(hass, config_entry, proxy, service_data):
     pump.read_factory_limits = AsyncMock(return_value=SimpleNamespace(min=0, max=40000))
     pump.transport.request = AsyncMock(side_effect=request)
     entity = "select.test_pump_requested_control_mode"
+    number = "number.test_pump_target_setpoint"
     with (
         patch("custom_components.grundfos_ble.coordinator.BleTransport", return_value=transport),
         patch("custom_components.grundfos_ble.coordinator.GrundfosPump", return_value=pump),
@@ -167,6 +168,11 @@ async def test_ha_controls(hass, config_entry, proxy, service_data):
         pump.transport.request.assert_not_awaited()
         if service_data == SERVICE_DATA_ALPHA_HWR:
             assert hass.states.get(entity).state == "constant_pressure"
+            pressure = hass.states.get(number)
+            assert float(pressure.state) == pytest.approx(2.5)
+            assert pressure.attributes["unit_of_measurement"] == "m"
+            assert pressure.attributes["max"] == 4.07
+            assert pressure.attributes["mode"] == "box"
             await hass.services.async_call(
                 "select",
                 "select_option",
@@ -174,14 +180,32 @@ async def test_ha_controls(hass, config_entry, proxy, service_data):
                 blocking=True,
             )
             assert hass.states.get(entity).state == "constant_flow"
+            flow = hass.states.get(number)
+            assert float(flow.state) == pytest.approx(1.44)
+            assert flow.attributes["unit_of_measurement"] == "m³/h"
+            assert flow.attributes["max"] == pytest.approx(40000 * 3600)
+            await hass.services.async_call(
+                "number", "set_value", {"entity_id": number, "value": 2.15}, blocking=True
+            )
+            assert float(hass.states.get(number).state) == pytest.approx(2.15)
+            assert len(sent(pump)) == 3
+            # A physical mode change between polls must not reinterpret a flow target as rpm.
+            state = operation(SPEED, 2300, run=0)
+            with pytest.raises(HomeAssistantError, match="Select the requested mode"):
+                await hass.services.async_call(
+                    "number", "set_value", {"entity_id": number, "value": 2.25}, blocking=True
+                )
+            assert len(sent(pump)) == 3
+            state = operation(FLOW, 2.15 / 3600, run=0)
             await hass.services.async_call(
                 DOMAIN,
                 "set_setpoint",
                 {"entity_id": entity, "mode": "constant_flow", "value": 2.3},
                 blocking=True,
             )
-            assert len(sent(pump)) == 3
+            assert len(sent(pump)) == 5
             assert float(hass.states.get("sensor.test_pump_setpoint").state) == pytest.approx(2.3)
         else:
             assert hass.states.get(entity) is None
+            assert hass.states.get(number) is None
         assert await hass.config_entries.async_unload(config_entry.entry_id)

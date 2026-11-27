@@ -12,7 +12,7 @@ Bluetooth LE. Local, no cloud, no account. It talks to the pump directly, in the
 language (GENIbus).
 
 You get sensors for flow, head, power, speed, voltage, temperatures, control mode, setpoint,
-alarms and warnings. This fork also adds a control mode selector and a setpoint action for
+alarms and warnings. This fork also adds a control mode selector and an editable setpoint for
 ALPHA HWR pumps that advertise family 52, type 7 and report operation data.
 
 It's built on the [grundfos-ble](https://github.com/83noit/grundfos-ble) library, which
@@ -105,9 +105,9 @@ The pairing (the bond) is stored **on the proxy that paired**. That means:
 ## Change mode or setpoint on an ALPHA HWR
 
 On the pump's device page, choose **Requested control mode** to switch modes using the
-stored target for that mode. To adjust the target, open **Developer tools → Actions → Grundfos
-Bluetooth: Set pump setpoint**. Target that pump's mode selector, choose its current mode,
-and enter the value in the corresponding unit.
+stored target for that mode. Under **Controls**, enter the desired **Target setpoint**. The field uses the
+active mode’s unit and the range reported by that pump. Automations can use
+`number.set_value` on this entity or the existing `grundfos_ble.set_setpoint` action.
 
 | Mode | Setpoint unit |
 |---|---|

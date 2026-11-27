@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from homeassistant.components.select import SelectEntity, SelectEntityDescription
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import CAP_OPERATION
 from .control import MODES
 from .coordinator import GrundfosConfigEntry, GrundfosCoordinator
-from .entity import GrundfosEntity
+from .entity import GrundfosEntity, async_add_hwr_control
 
 
 async def async_setup_entry(
@@ -18,31 +17,7 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Identify existing entries by advertisement, including entries created before this fork."""
-    coordinator = entry.runtime_data
-    if not coordinator.has(CAP_OPERATION):
-        return
-
-    unsubscribe: CALLBACK_TYPE | None = None
-
-    @callback
-    def stop_listening() -> None:
-        nonlocal unsubscribe
-        if unsubscribe is not None:
-            unsubscribe()
-            unsubscribe = None
-
-    @callback
-    def add_when_identified() -> None:
-        adv = coordinator.advertisement
-        if adv is None:
-            return
-        stop_listening()
-        if (adv.family, adv.type) == (52, 7):
-            async_add_entities([PumpModeSelect(coordinator)])
-
-    unsubscribe = coordinator.async_add_listener(add_when_identified)
-    entry.async_on_unload(stop_listening)
-    add_when_identified()
+    async_add_hwr_control(entry, async_add_entities, PumpModeSelect)
 
 
 class PumpModeSelect(GrundfosEntity, SelectEntity):

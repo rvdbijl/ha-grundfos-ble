@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from homeassistant.components.bluetooth.passive_update_coordinator import (
     PassiveBluetoothCoordinatorEntity,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityDescription
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN
-from .coordinator import GrundfosCoordinator
+from .const import CAP_OPERATION, DOMAIN
+from .coordinator import GrundfosConfigEntry, GrundfosCoordinator
 
 
 def supported[D: EntityDescription](
@@ -66,3 +67,37 @@ class GrundfosEntity(PassiveBluetoothCoordinatorEntity[GrundfosCoordinator]):
             and coordinator.has_live_data
             and all(capability in coordinator.data.read for capability in requires)
         )
+
+
+@callback
+def async_add_hwr_control(
+    entry: GrundfosConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    entity_type: Callable[[GrundfosCoordinator], GrundfosEntity],
+) -> None:
+    """Add a control once the advertisement identifies a supported ALPHA HWR."""
+    coordinator = entry.runtime_data
+    if not coordinator.has(CAP_OPERATION):
+        return
+
+    unsubscribe: CALLBACK_TYPE | None = None
+
+    @callback
+    def stop_listening() -> None:
+        nonlocal unsubscribe
+        if unsubscribe is not None:
+            unsubscribe()
+            unsubscribe = None
+
+    @callback
+    def add_when_identified() -> None:
+        adv = coordinator.advertisement
+        if adv is None:
+            return
+        stop_listening()
+        if (adv.family, adv.type) == (52, 7):
+            async_add_entities([entity_type(coordinator)])
+
+    unsubscribe = coordinator.async_add_listener(add_when_identified)
+    entry.async_on_unload(stop_listening)
+    add_when_identified()

@@ -8,6 +8,7 @@ import contextlib
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
+import math
 import time
 
 from bleak.exc import BleakError
@@ -37,6 +38,7 @@ from grundfos_ble import (
     BleTransport,
     ConnectionLost,
     ControlMode,
+    FactoryLimits,
     Faults,
     FlowLimiter,
     GrundfosConnectionError,
@@ -57,7 +59,7 @@ from grundfos_ble import (
 from grundfos_ble.exceptions import ObjectVersionError
 from grundfos_ble.genibus.objects import read_f32
 from grundfos_ble.pump import decode_measurements
-from grundfos_ble.registry.alpha2go import MOTOR_STATE, PROCESS_VALUES
+from grundfos_ble.registry.alpha2go import MOTOR_STATE, PROCESS_VALUES, setpoint_display
 
 from .const import (
     ADVERT_STALE_SECONDS,
@@ -93,7 +95,7 @@ from .const import (
     REAUTH_BACKOFF,
     RETRY_PAUSE,
 )
-from .control import apply_setting
+from .control import MODES, apply_setting
 from .redact import redact_address, scrub, scrub_scanners
 
 type GrundfosConfigEntry = ConfigEntry[GrundfosCoordinator]
@@ -150,6 +152,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             connectable=True,
         )
         self.data = PumpData()
+        self.setpoint_ranges: dict[int, tuple[float, float]] = {}
         self.capabilities: frozenset[str] = frozenset(entry.data.get(CONF_CAPABILITIES, ()))
         self.advertisement: Advertisement | None = None
         self.rssi: int | None = None
@@ -401,7 +404,8 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
                 async with asyncio.timeout(POLL_TIMEOUT):
                     await transport.connect()
                     pump = GrundfosPump(transport)
-                    await apply_setting(pump, mode, value)
+                    _, limits = await apply_setting(pump, mode, value)
+                    self._cache_setpoint_range(mode, limits)
                     self.data.operation = await pump.read_operation()
                     self.data.read |= {CAP_OPERATION}
             except ServiceValidationError:
@@ -516,6 +520,19 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         async def operation() -> None:
             data.operation = await pump.read_operation()
 
+        async def setpoint_range() -> None:
+            op = data.operation
+            adv = self.advertisement
+            if (
+                adv
+                and (adv.family, adv.type) == (52, 7)
+                and op
+                and op.control_mode in MODES.values()
+                and op.control_mode not in self.setpoint_ranges
+            ):
+                mode = ControlMode(op.control_mode)
+                self._cache_setpoint_range(mode, await pump.read_factory_limits(mode))
+
         async def stored_setpoint() -> None:
             if data.operation is not None:
                 data.stored_setpoint = await self._read_stored_setpoint(pump, data.operation)
@@ -542,6 +559,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         # only, goes last so that it cannot cost the others their turn.
         steps: tuple[tuple[str, tuple[str, ...], Callable[[], Awaitable[None]]], ...] = (
             (CAP_OPERATION, (CAP_OPERATION,), operation),
+            ("setpoint_range", (), setpoint_range),
             (CAP_ALARMS, (CAP_ALARMS, CAP_WARNINGS), faults),
             (CAP_AUTONIGHT, (CAP_AUTONIGHT,), autonight),
             (CAP_MAX_FLOW_LIMITER, (CAP_MAX_FLOW_LIMITER, CAP_MIN_FLOW_LIMITER), limiters),
@@ -599,6 +617,27 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
                 self.entry.title,
                 key,
             )
+
+    def _cache_setpoint_range(self, mode: ControlMode, limits: FactoryLimits) -> None:
+        """Keep this pump's factory limits in the same units as its reported setpoint."""
+        if limits.min is not None and limits.max is not None:
+            low = setpoint_display(mode, limits.min)
+            high = setpoint_display(mode, limits.max)
+            if (
+                low
+                and high
+                and math.isfinite(low[0])
+                and math.isfinite(high[0])
+                and low[0] < high[0]
+            ):
+                # Align the number box to editable increments inside the factory range.
+                scale = 1 if low[1] == "rpm" else 100
+                minimum = math.ceil(low[0] * scale) / scale
+                maximum = math.floor(high[0] * scale) / scale
+                if minimum <= maximum:
+                    self.setpoint_ranges[mode] = (minimum, maximum)
+                    return
+        self.setpoint_ranges.pop(mode, None)
 
     async def _read_stored_setpoint(
         self, pump: GrundfosPump, operation: OperationState
