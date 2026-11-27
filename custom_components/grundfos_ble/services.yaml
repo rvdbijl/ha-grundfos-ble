@@ -1,0 +1,21 @@
+set_setpoint:
+  target:
+    entity:
+      - integration: grundfos_ble
+        domain: select
+  fields:
+    mode:
+      required: true
+      selector:
+        select:
+          options:
+            - constant_speed
+            - constant_pressure
+            - proportional_pressure
+            - constant_flow
+    value:
+      required: true
+      selector:
+        number:
+          mode: box
+          step: any

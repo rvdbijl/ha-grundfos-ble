@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_ADDRESS
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
@@ -154,8 +155,12 @@ async def test_pairing_a_listed_supported_pump_still_rejects_an_unknown_identity
 async def test_a_supported_pump_keeps_the_probe_frames(
     hass: HomeAssistant, proxy: FakeProxyScanner, mock_pairing: dict[str, Any]
 ) -> None:
+    discovered = asyncio.Event()
+    hass.bus.async_listen_once(
+        config_entries.EVENT_FLOW_DISCOVERED, callback(lambda _: discovered.set())
+    )
     proxy.inject()
-    await hass.async_block_till_done()
+    await asyncio.wait_for(discovered.wait(), 5)
     (flow,) = [f for f in hass.config_entries.flow.async_progress() if f["handler"] == DOMAIN]
     result = await hass.config_entries.flow.async_configure(flow["flow_id"])
     result = await _run_pairing(hass, result["flow_id"])

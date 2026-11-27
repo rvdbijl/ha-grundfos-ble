@@ -10,6 +10,9 @@ from homeassistant.const import CONF_ADDRESS, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import service
+from homeassistant.helpers.typing import ConfigType
+import probatio
 
 from grundfos_ble import profile_for
 
@@ -22,11 +25,28 @@ from .const import (
     ISSUE_NOW_SUPPORTED,
     NEW_PUMP_URL,
 )
+from .control import MODES
 from .coordinator import GrundfosConfigEntry, GrundfosCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]
+PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.SELECT]
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the mode selector's setpoint action."""
+    service.async_register_platform_entity_service(
+        hass,
+        DOMAIN,
+        "set_setpoint",
+        entity_domain=Platform.SELECT,
+        func="async_set_setpoint",
+        schema={
+            probatio.Required("mode"): probatio.In(MODES),
+            probatio.Required("value"): probatio.Coerce(float),
+        },
+    )
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: GrundfosConfigEntry) -> bool:

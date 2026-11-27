@@ -335,6 +335,17 @@
       "min_flow_limiter": {
         "name": "Minimum flow limiter"
       }
+    },
+    "select": {
+      "requested_control_mode": {
+        "name": "Requested control mode",
+        "state": {
+          "constant_speed": "Constant speed",
+          "constant_pressure": "Constant pressure",
+          "proportional_pressure": "Proportional pressure",
+          "constant_flow": "Constant flow"
+        }
+      }
     }
   },
   "issues": {
@@ -367,6 +378,22 @@
           "needs_pairing": "The pump refused the existing pairing. Close this, then choose Reconfigure on {name} and press the pump's Bluetooth button.",
           "cannot_connect": "Could not read the pump: {reason}",
           "still_unsupported": "The pump reported an identity this version can't read after all. Please open an issue with its diagnostics."
+        }
+      }
+    }
+  },
+  "services": {
+    "set_setpoint": {
+      "name": "Set pump setpoint",
+      "description": "Set the target for the currently selected mode and confirm the pump reading.",
+      "fields": {
+        "mode": {
+          "name": "Current control mode",
+          "description": "Must match the pump. Select the mode first when changing modes."
+        },
+        "value": {
+          "name": "Setpoint",
+          "description": "Use rpm for speed, metres of head for pressure or m³/h for flow."
         }
       }
     }

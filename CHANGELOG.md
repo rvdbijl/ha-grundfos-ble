@@ -6,6 +6,12 @@ Notable changes, newest first. The format follows
 
 ## [Unreleased]
 
+### RW fork 0.3.1b1
+
+- Added an ALPHA HWR mode selector and a setpoint action for constant speed, constant
+  pressure, proportional pressure and constant flow. Commands check the pump's read-back.
+- Includes the ALPHA 15-58 motor v2 power and speed decoder.
+
 ## [0.3.0] - 2026-11-25
 
 Everything in 0.3.0b1 and 0.3.0b2 below. The ALPHA HWR support is confirmed by the owner of an

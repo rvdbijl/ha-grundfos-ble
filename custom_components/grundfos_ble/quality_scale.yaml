@@ -4,9 +4,7 @@
 # "exempt" quotes the rule's own exception.
 rules:
   # Bronze
-  action-setup:
-    status: exempt
-    comment: The integration registers no custom actions.
+  action-setup: done
   appropriate-polling:
     status: done
     comment: >-
@@ -27,9 +25,7 @@ rules:
     comment: >-
       grundfos-ble is MIT, public on GitHub, and published to PyPI by trusted publishing from
       its CI.
-  docs-actions:
-    status: exempt
-    comment: No custom actions.
+  docs-actions: done
   docs-conditions:
     status: exempt
     comment: No custom conditions.
@@ -62,9 +58,7 @@ rules:
   unique-config-entry: done
 
   # Silver
-  action-exceptions:
-    status: exempt
-    comment: No custom actions and only read-only platforms.
+  action-exceptions: done
   config-entry-unloading:
     status: done
     comment: Unloading cancels a running poll and waits for it, so no poll outlives the entry.

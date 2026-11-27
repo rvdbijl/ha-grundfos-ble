@@ -25,6 +25,7 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.event import async_track_time_interval
@@ -92,6 +93,7 @@ from .const import (
     REAUTH_BACKOFF,
     RETRY_PAUSE,
 )
+from .control import apply_setting
 from .redact import redact_address, scrub, scrub_scanners
 
 type GrundfosConfigEntry = ConfigEntry[GrundfosCoordinator]
@@ -167,6 +169,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         self._cancel_tick: CALLBACK_TYPE | None = None
         self._polling = False
         self._paused = False
+        self._connection_lock = asyncio.Lock()
         self._idle = asyncio.Event()
         self._idle.set()
         self._poll_task: asyncio.Task[object] | None = None
@@ -242,12 +245,13 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait({task})
         self._debounced_poll.async_cancel()
+        async with self._connection_lock:
+            pass
 
     async def async_wait_idle(self) -> None:
-        """Wait, at most one poll's length, for a running poll to finish."""
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(POLL_TIMEOUT):
-                await self._idle.wait()
+        """Wait for a running poll or control request to release the connection."""
+        async with self._connection_lock:
+            pass
 
     @callback
     def _async_tick(self, _now: datetime) -> None:
@@ -345,6 +349,15 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         super()._async_handle_bluetooth_event(service_info, change)
 
     async def _async_poll_pump(self, service_info: BluetoothServiceInfoBleak) -> PumpData:
+        async with self._connection_lock:
+            if self._paused or self.entry.state in (
+                ConfigEntryState.UNLOAD_IN_PROGRESS,
+                ConfigEntryState.NOT_LOADED,
+            ):
+                return self.data
+            return await self._poll_locked(service_info)
+
+    async def _poll_locked(self, service_info: BluetoothServiceInfoBleak) -> PumpData:
         self.poll_count += 1
         self._polling = True
         self._idle.clear()
@@ -364,6 +377,44 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             self._polling = False
             self._poll_task = None
             self._idle.set()
+
+    async def async_change_setting(self, mode: ControlMode, value: float | None = None) -> None:
+        """Write only on an explicit HA command, serialized with this pump's polls."""
+        async with self._connection_lock:
+            adv = self.advertisement
+            if (
+                self.entry.state != ConfigEntryState.LOADED
+                or self._paused
+                or adv is None
+                or (adv.family, adv.type) != (52, 7)
+                or adv.button_pressed
+                or not self.connected
+            ):
+                raise HomeAssistantError("The ALPHA HWR pump is unavailable or pairing")
+            device = bluetooth.async_ble_device_from_address(
+                self.hass, self.address, connectable=True
+            )
+            if device is None:
+                raise HomeAssistantError("No connectable Bluetooth path to the pump")
+            transport = BleTransport(device, name=self.entry.title, max_attempts=1)
+            try:
+                async with asyncio.timeout(POLL_TIMEOUT):
+                    await transport.connect()
+                    pump = GrundfosPump(transport)
+                    await apply_setting(pump, mode, value)
+                    self.data.operation = await pump.read_operation()
+                    self.data.read |= {CAP_OPERATION}
+            except ServiceValidationError:
+                raise
+            except HomeAssistantError:
+                self.data.operation = None
+                raise
+            except (GrundfosError, BleakError, TimeoutError) as err:
+                self.data.operation = None
+                raise HomeAssistantError(f"Could not confirm pump setting: {err}") from err
+            finally:
+                await transport.disconnect()
+                self.async_update_listeners()
 
     async def _async_attempt(
         self, service_info: BluetoothServiceInfoBleak, *, retry: bool

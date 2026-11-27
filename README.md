@@ -12,8 +12,8 @@ Bluetooth LE. Local, no cloud, no account. It talks to the pump directly, in the
 language (GENIbus).
 
 You get sensors for flow, head, power, speed, voltage, temperatures, control mode, setpoint,
-alarms and warnings. It only reads: it never changes anything on the pump, and the
-`grundfos-ble` version it uses refuses every write anyway.
+alarms and warnings. This fork also adds a control mode selector and a setpoint action for
+ALPHA HWR pumps that advertise family 52, type 7 and report operation data.
 
 It's built on the [grundfos-ble](https://github.com/83noit/grundfos-ble) library, which
 [credits](https://github.com/83noit/grundfos-ble#acknowledgements) the projects it learned
@@ -101,6 +101,30 @@ The pairing (the bond) is stored **on the proxy that paired**. That means:
 | Voltage, Differential pressure, DC-link voltage, Current, DC power, Ambient temperature, PCB temperature, Running time in the last 24 h, Powered time since commissioning, Power-ups, Operation mode, flow limits, AutoNight, limiter flags, Starts in the last 24 h, Signal strength | Off by default; turn on the ones you want. DC power and the temperature slots are decoded from recorded traffic and marked unconfirmed. |
 | Energy | Total energy, kept by the pump; it survives a power cut. |
 | Start count, Operating time since commissioning, Current run time | Diagnostic counters. The first two count since the pump was first set up; the run time starts again at every power-up. |
+
+## Change mode or setpoint on an ALPHA HWR
+
+On the pump's device page, choose **Requested control mode** to switch modes using the
+stored target for that mode. To adjust the target, open **Developer tools → Actions → Grundfos
+Bluetooth: Set pump setpoint**. Target that pump's mode selector, choose its current mode,
+and enter the value in the corresponding unit.
+
+| Mode | Setpoint unit |
+|---|---|
+| Constant speed | rpm |
+| Constant pressure or proportional pressure | metres of head |
+| Constant flow | m³/h |
+
+The action reads the active mode, run state and factory limits from that pump before
+writing. It requires local control and preserves the current auto or stopped state and the
+schedule overview. HA verifies a requested change by reading the pump's prioritized operation
+request. If confirmation fails after transmission, check the pump's reported mode and
+setpoint before issuing another command.
+
+The controls follow the [ALPHA HWR hardware observations](https://github.com/eman/alpha-hwr/blob/main/docs/guides/verified_writes.md).
+Integration tests exercise both HA actions and the Bluetooth messages offline. Live verification
+on the ALPHA 15-58FR is pending. The default Marketplace listing tracks the upstream integration.
+To use these controls, install this fork's component.
 
 ## Options
 
@@ -192,7 +216,7 @@ actions:
 
 - Alpha, built in my spare time for my own setup: see
   [SUPPORT.md](https://github.com/83noit/ha-grundfos-ble/blob/main/SUPPORT.md) for what to expect.
-- Read-only for now.
+- The ALPHA2 GO integration provides sensors only.
 - Only ESPHome Bluetooth proxies have been tested. A local Linux (BlueZ) adapter can pair since
   0.1.2, but it hasn't been tested here, and a built-in adapter may drop polls, which show up
   as gaps in the history. An ESPHome proxy near the pump is the way to go. When you pair
