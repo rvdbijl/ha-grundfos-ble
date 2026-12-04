@@ -63,6 +63,7 @@ from grundfos_ble.registry.alpha2go import MOTOR_STATE, PROCESS_VALUES, setpoint
 
 from .const import (
     ADVERT_STALE_SECONDS,
+    BUTTON_WINDOW,
     CAP_ALARMS,
     CAP_AUTONIGHT,
     CAP_ENERGY,
@@ -172,6 +173,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         self._cancel_tick: CALLBACK_TYPE | None = None
         self._polling = False
         self._paused = False
+        self._button_window_until = 0.0
         self._connection_lock = asyncio.Lock()
         self._idle = asyncio.Event()
         self._idle.set()
@@ -307,7 +309,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
     ) -> bool:
         if self._polling or self._paused or self.hass.state is not CoreState.running:
             return False
-        if self.advertisement is not None and self.advertisement.button_pressed:
+        if monotonic_time_coarse() < self._button_window_until:
             return False  # someone is pairing; a poll now could take the window from them
         interval = REAUTH_BACKOFF if self.reauth_raised else self.scan_interval
         if seconds_since_last_poll is not None and seconds_since_last_poll < interval:
@@ -345,6 +347,12 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             service_info.service_data.get(GRUNDFOS_SERVICE_UUID, b"")
         )
         if advertisement is not None:
+            # Some ALPHA pumps keep this bit set between button presses. Repeated
+            # flagged adverts must not extend the same pairing window.
+            if not advertisement.button_pressed:
+                self._button_window_until = 0.0
+            elif self.advertisement is None or not self.advertisement.button_pressed:
+                self._button_window_until = service_info.time + BUTTON_WINDOW
             self.advertisement = advertisement
         self.rssi = service_info.rssi
         self.source = service_info.source
@@ -390,7 +398,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
                 or self._paused
                 or adv is None
                 or (adv.family, adv.type) != (52, 7)
-                or adv.button_pressed
+                or monotonic_time_coarse() < self._button_window_until
                 or not self.connected
             ):
                 raise HomeAssistantError("The ALPHA HWR pump is unavailable or pairing")

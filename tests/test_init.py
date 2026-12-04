@@ -25,6 +25,7 @@ from pytest_homeassistant.common import (
 
 from custom_components.grundfos_ble.const import (
     ADVERT_STALE_SECONDS,
+    BUTTON_WINDOW,
     DOMAIN,
     FAILURES_BEFORE_UNAVAILABLE,
     MAX_PAIRING_FAILURES,
@@ -560,6 +561,17 @@ async def test_polling_waits_for_pairing_and_for_a_pressed_button(
     proxy.inject(service_data=SERVICE_DATA_BUTTON)
     await hass.async_block_till_done()
     assert not coordinator._needs_poll(info, 120)
+    with patch(
+        "custom_components.grundfos_ble.coordinator.monotonic_time_coarse",
+        return_value=info.time + BUTTON_WINDOW + 1,
+    ):
+        # A changed payload gets through HA's duplicate filter while the flag stays high.
+        still_pressed = bytearray(SERVICE_DATA_BUTTON)
+        still_pressed[7] |= 0x01
+        proxy.inject(service_data=bytes(still_pressed), at=info.time + BUTTON_WINDOW + 1)
+        assert coordinator._needs_poll(info, 120)
+        coordinator.pause_polling()
+        assert not coordinator._needs_poll(info, 120)
 
 
 async def test_stale_adverts_clear_the_readings(

@@ -6,6 +6,10 @@ Notable changes, newest first. The format follows
 
 ## [Unreleased]
 
+### RW fork 0.3.1b3
+
+- Resume polling and allow controls after the button window expires when a pump keeps advertising the pairing flag. Active pairing flows still take priority.
+
 ### RW fork 0.3.1b2
 
 - Added a Target setpoint number control to each ALPHA HWR device page. Its unit and limits follow the active mode.
