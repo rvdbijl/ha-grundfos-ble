@@ -237,12 +237,17 @@ def mock_pairing() -> Generator[dict[str, Any]]:
     pump.read_identity = AsyncMock(return_value=identity)
     pump.probe_capabilities = AsyncMock(return_value=probe)
 
+    async def button(_hass: HomeAssistant, _address: str, after: float, _deadline: float) -> Any:
+        if after:
+            raise TimeoutError
+        return service_info(SERVICE_DATA_BUTTON)
+
     with (
         patch("custom_components.grundfos_ble.config_flow.BleTransport", return_value=transport),
         patch("custom_components.grundfos_ble.config_flow.GrundfosPump", return_value=pump),
         patch(
-            "custom_components.grundfos_ble.config_flow.async_process_advertisements",
-            new=AsyncMock(return_value=service_info(SERVICE_DATA_BUTTON)),
+            "custom_components.grundfos_ble.config_flow._async_wait_for_button",
+            new=AsyncMock(side_effect=button, return_value=service_info(SERVICE_DATA_BUTTON)),
         ) as wait_for_button,
     ):
         yield {

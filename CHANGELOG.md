@@ -6,6 +6,10 @@ Notable changes, newest first. The format follows
 
 ## [Unreleased]
 
+### RW fork 0.3.1b4
+
+- Keep a pairing session open for new button advertisements after an early connection failure, including when the pump repeats the same advertisement.
+
 ### RW fork 0.3.1b3
 
 - Resume polling and allow controls after the button window expires when a pump keeps advertising the pairing flag. Active pairing flows still take priority.

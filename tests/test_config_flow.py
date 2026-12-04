@@ -12,6 +12,7 @@ from homeassistant.data_entry_flow import FlowResultType
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.grundfos_ble.config_flow import _async_wait_for_button
 from custom_components.grundfos_ble.const import (
     CONF_CAPABILITIES,
     CONF_MODEL,
@@ -406,13 +407,11 @@ async def test_real_button_wait(
     """Run the wait-for-button step for real: the flow continues on a fresh button advert."""
     import asyncio
 
-    from homeassistant.components.bluetooth import async_process_advertisements
-
     from custom_components.grundfos_ble import config_flow
 
     proxy.inject()
     result = await _start_bluetooth_flow(hass)
-    with patch.object(config_flow, "async_process_advertisements", async_process_advertisements):
+    with patch.object(config_flow, "_async_wait_for_button", _async_wait_for_button):
         result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
         assert result["type"] is FlowResultType.SHOW_PROGRESS
         await asyncio.sleep(0)
@@ -420,6 +419,42 @@ async def test_real_button_wait(
         await hass.async_block_till_done()
         result = await hass.config_entries.flow.async_configure(result["flow_id"])
     assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_retries_after_an_early_connection_timeout_in_the_same_flow(
+    hass: HomeAssistant, proxy: FakeProxyScanner, mock_pairing: dict[str, Any]
+) -> None:
+    proxy.inject()
+    mock_pairing["transport"].connect.side_effect = [TimeoutError(), None]
+    mock_pairing["wait_for_button"].side_effect = [
+        service_info(SERVICE_DATA_BUTTON),
+        service_info(SERVICE_DATA_BUTTON),
+    ]
+    result = await _start_bluetooth_flow(hass)
+    result = await _run_pairing(hass, result["flow_id"])
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    first, second = mock_pairing["wait_for_button"].await_args_list
+    assert second.args[2] > first.args[2]
+    assert second.args[3] == first.args[3]
+    assert mock_pairing["transport"].disconnect.await_count == 2
+
+
+async def test_wait_accepts_a_new_identical_advert_but_not_its_cached_predecessor(
+    hass: HomeAssistant,
+    proxy: FakeProxyScanner,
+) -> None:
+    import asyncio
+    import time
+
+    proxy.inject(service_data=SERVICE_DATA_BUTTON)
+    after = time.monotonic()
+    task = hass.async_create_task(
+        _async_wait_for_button(hass, PUMP_ADDRESS, after, hass.loop.time() + 2)
+    )
+    await asyncio.sleep(0)
+    assert not task.done()
+    proxy.inject(service_data=SERVICE_DATA_BUTTON)
+    assert (await task).time > after
 
 
 def test_fresh_button_press_filter() -> None:

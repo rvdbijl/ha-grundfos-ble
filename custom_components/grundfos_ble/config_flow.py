@@ -21,9 +21,7 @@ from typing import Any
 
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import (
-    BluetoothScanningMode,
     BluetoothServiceInfoBleak,
-    async_process_advertisements,
 )
 from homeassistant.config_entries import (
     ConfigEntry,
@@ -43,10 +41,12 @@ from grundfos_ble import (
     BleTransport,
     Capture,
     ConnectionLost,
+    GrundfosConnectionError,
     GrundfosError,
     GrundfosPump,
     Identity,
     PairingRequired,
+    PairingUnsupported,
     ProbeResult,
     Recorder,
     RequestTimeout,
@@ -94,6 +94,7 @@ class PairOutcome:
     placeholders: dict[str, str] = field(default_factory=dict)
     data: dict[str, Any] = field(default_factory=dict)
     name: str | None = None
+    retry_on_advertisement: bool = False
 
 
 def _is_grundfos(service_info: BluetoothServiceInfoBleak) -> bool:
@@ -154,6 +155,37 @@ def _fresh_button_press(service_info: BluetoothServiceInfoBleak) -> bool:
     if advertisement is None or not advertisement.button_pressed:
         return False
     return time.monotonic() - service_info.time <= BUTTON_FLAG_MAX_AGE
+
+
+async def _async_wait_for_button(
+    hass: HomeAssistant, address: str, after: float, deadline: float
+) -> BluetoothServiceInfoBleak:
+    """Wait for fresh, connectable button data, including repeated identical packets."""
+    received: asyncio.Future[BluetoothServiceInfoBleak] = hass.loop.create_future()
+
+    @callback
+    def on_advert(info: BluetoothServiceInfoBleak) -> None:
+        if (
+            not received.done()
+            and info.connectable
+            and info.time > after
+            and _fresh_button_press(info)
+        ):
+            received.set_result(info)
+
+    remaining = deadline - hass.loop.time()
+    if remaining <= 0:
+        raise TimeoutError
+    cancel = bluetooth.async_register_advertisement_callback(hass, on_advert, address)
+    scan = hass.async_create_task(bluetooth.async_request_active_scan(hass, remaining))
+    try:
+        if info := bluetooth.async_last_service_info(hass, address, connectable=True):
+            on_advert(info)
+        async with asyncio.timeout_at(deadline):
+            return await received
+    finally:
+        cancel()
+        scan.cancel()
 
 
 def _button_window_open(hass: HomeAssistant, address: str) -> bool:
@@ -385,8 +417,9 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
         if self._entry is not None and self._entry.state is ConfigEntryState.LOADED:
             coordinator = self._entry.runtime_data
             coordinator.pause_polling()
-            await coordinator.async_wait_idle()  # a running poll would hold the pump's link
         try:
+            if coordinator is not None:
+                await coordinator.async_wait_idle()  # a running poll would hold the pump's link
             return await self._async_wait_and_pair(address)
         except Exception:
             _LOGGER.exception("Unexpected error while pairing with %s", redact_address(address))
@@ -397,17 +430,29 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def _async_wait_and_pair(self, address: str) -> PairOutcome:
         """Wait for the button, then connect, pair, read the identity and probe."""
-        try:
-            await async_process_advertisements(
-                self.hass,
-                _fresh_button_press,
-                {"address": address},
-                BluetoothScanningMode.ACTIVE,
-                int(BUTTON_WAIT_TIMEOUT),
+        deadline = self.hass.loop.time() + BUTTON_WAIT_TIMEOUT
+        after = 0.0
+        outcome = PairOutcome(error="button_timeout")
+        while self.hass.loop.time() < deadline:
+            try:
+                advert = await _async_wait_for_button(self.hass, address, after, deadline)
+            except TimeoutError:
+                break
+            if self.hass.loop.time() >= deadline:
+                break
+            outcome = await self._async_pair_once(address, first_attempt=after == 0.0)
+            if not outcome.retry_on_advertisement:
+                break
+            # Ignore replays of the triggering packet. A later fresh advertisement may
+            # already be cached when the failed connection finishes disconnecting.
+            after = advert.time + BUTTON_FLAG_MAX_AGE
+            _LOGGER.debug(
+                "Waiting for another button advertisement from %s", redact_address(address)
             )
-        except TimeoutError:
-            return PairOutcome(error="button_timeout")
+        return outcome
 
+    async def _async_pair_once(self, address: str, *, first_attempt: bool) -> PairOutcome:
+        """Try one qualifying advertisement and finish the probe if pairing succeeds."""
         device = bluetooth.async_ble_device_from_address(self.hass, address, connectable=True)
         if device is None:
             return PairOutcome(error="no_connectable_proxy")
@@ -435,12 +480,15 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
         def missed() -> PairOutcome:
             return PairOutcome(
                 error="window_missed",
+                retry_on_advertisement=True,
                 placeholders={"source": source(), "seconds": f"{time.monotonic() - started:.1f}"},
             )
 
         try:
             try:
-                await self._async_connect_for_pairing(transport, address)
+                await self._async_connect_for_pairing(
+                    transport, address, first_attempt=first_attempt
+                )
             except PairingRequired as err:
                 _LOGGER.debug(
                     "Pairing refused via %s after %.1fs: %s",
@@ -452,6 +500,13 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
             except (ConnectionLost, RequestTimeout) as err:
                 _LOGGER.debug("No encrypted link via %s: %s", logged(), scrub(str(err)))
                 return missed()
+            except (GrundfosConnectionError, TimeoutError) as err:
+                _LOGGER.debug("Pairing connection failed via %s: %s", logged(), scrub(str(err)))
+                return PairOutcome(
+                    error="cannot_connect",
+                    placeholders={"source": source(), "reason": str(err)},
+                    retry_on_advertisement=not isinstance(err, PairingUnsupported),
+                )
             connect_seconds = time.monotonic() - started
             # Paired: from here a timeout is the pump not answering, not a missed window. One
             # more try on a fresh link (with the new bond) before giving up.
@@ -535,7 +590,9 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
             data={CONF_COLLECT_ONLY: False, **data} if self._collect else data,
         )
 
-    async def _async_connect_for_pairing(self, transport: BleTransport, address: str) -> None:
+    async def _async_connect_for_pairing(
+        self, transport: BleTransport, address: str, *, first_attempt: bool
+    ) -> None:
         """Connect and pair, first with whatever bond the adapter holds.
 
         A local BlueZ adapter whose bond the pump dropped reconnects with the old keys and never
@@ -546,7 +603,7 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
         try:
             await transport.connect()
         except PairingRequired:
-            if not _button_window_open(self.hass, address):
+            if not first_attempt or not _button_window_open(self.hass, address):
                 raise
             removed = False
             for scanner_device in bluetooth.async_scanner_devices_by_address(
