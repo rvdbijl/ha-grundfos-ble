@@ -6,6 +6,10 @@ Notable changes, newest first. The format follows
 
 ## [Unreleased]
 
+### RW fork 0.3.1b5
+
+- Keep fragmented pump replies until the active request expires, including when a Bluetooth proxy delivers notifications more than half a second apart.
+
 ### RW fork 0.3.1b4
 
 - Keep a pairing session open for new button advertisements after an early connection failure, including when the pump repeats the same advertisement.

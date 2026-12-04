@@ -15,7 +15,6 @@ from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant
 
 from grundfos_ble import (
-    BleTransport,
     GrundfosError,
     GrundfosPump,
     PairingRequired,
@@ -26,6 +25,7 @@ from .config_flow import capture_lines, supported_entry_data
 from .const import CONF_CAPABILITIES, CONF_COLLECT_ONLY, PAIR_CONNECT_TIMEOUT
 from .coordinator import GrundfosConfigEntry
 from .redact import scrub
+from .transport import BleTransport
 
 
 class NowSupportedFlow(RepairsFlow):

@@ -35,7 +35,6 @@ from homeassistant.util import dt as dt_util
 from grundfos_ble import (
     GRUNDFOS_SERVICE_UUID,
     Advertisement,
-    BleTransport,
     ConnectionLost,
     ControlMode,
     FactoryLimits,
@@ -98,6 +97,7 @@ from .const import (
 )
 from .control import MODES, apply_setting
 from .redact import redact_address, scrub, scrub_scanners
+from .transport import BleTransport
 
 type GrundfosConfigEntry = ConfigEntry[GrundfosCoordinator]
 

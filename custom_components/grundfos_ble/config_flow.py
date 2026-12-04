@@ -38,7 +38,6 @@ import probatio
 
 from grundfos_ble import (
     GRUNDFOS_SERVICE_UUID,
-    BleTransport,
     Capture,
     ConnectionLost,
     GrundfosConnectionError,
@@ -82,6 +81,7 @@ from .const import (
 )
 from .coordinator import GrundfosCoordinator
 from .redact import redact_address, scrub
+from .transport import BleTransport
 
 _LOGGER = logging.getLogger(__name__)
 
