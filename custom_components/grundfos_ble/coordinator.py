@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections import defaultdict
+from collections.abc import AsyncIterator, Awaitable, Callable
 import contextlib
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -175,6 +176,9 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         self._paused = False
         self._button_window_until = 0.0
         self._connection_lock = asyncio.Lock()
+        self._radio_locks: dict[str, asyncio.Lock] = hass.data.setdefault(
+            f"{DOMAIN}_poll_radio_locks", defaultdict(asyncio.Lock)
+        )
         self._idle = asyncio.Event()
         self._idle.set()
         self._poll_task: asyncio.Task[object] | None = None
@@ -368,18 +372,62 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
                 return self.data
             return await self._poll_locked(service_info)
 
+    def _poll_sources(self, service_info: BluetoothServiceInfoBleak) -> set[str]:
+        return {service_info.source} | {
+            path.scanner.source
+            for path in bluetooth.async_scanner_devices_by_address(
+                self.hass, self.address, connectable=True
+            )
+        }
+
+    @contextlib.asynccontextmanager
+    async def _reserve_poll_radios(
+        self, info: BluetoothServiceInfoBleak
+    ) -> AsyncIterator[BluetoothServiceInfoBleak | None]:
+        """Reserve every current HA fallback path in stable order to avoid deadlock."""
+        while True:
+            sources = self._poll_sources(info)
+            async with contextlib.AsyncExitStack() as radios:
+                waited = False
+                for source in sorted(sources):
+                    lock = self._radio_locks[source]
+                    waited |= lock.locked()
+                    await radios.enter_async_context(lock)
+                if waited:
+                    latest = bluetooth.async_last_service_info(
+                        self.hass, self.address, connectable=True
+                    )
+                    now = monotonic_time_coarse()
+                    if (
+                        self._paused
+                        or latest is None
+                        or now - latest.time > POLL_ADVERT_MAX_AGE
+                        or now < self._button_window_until
+                        or self.entry.state != ConfigEntryState.LOADED
+                    ):
+                        yield None
+                        return
+                    info = latest
+                    if not self._poll_sources(info).issubset(sources):
+                        continue  # a new fallback path appeared while queued
+                yield info
+                return
+
     async def _poll_locked(self, service_info: BluetoothServiceInfoBleak) -> PumpData:
-        self.poll_count += 1
         self._polling = True
         self._idle.clear()
         self._poll_task = asyncio.current_task()
         try:
-            async with asyncio.timeout(POLL_TIMEOUT):
-                data = await self._async_attempt(service_info, retry=True)
-                if data is None:
-                    await asyncio.sleep(RETRY_PAUSE)
-                    data = await self._async_attempt(service_info, retry=False)
-                return data or self.data
+            async with self._reserve_poll_radios(service_info) as latest:
+                if latest is None:
+                    return self.data
+                self.poll_count += 1
+                async with asyncio.timeout(POLL_TIMEOUT):
+                    data = await self._async_attempt(latest, retry=True)
+                    if data is None:
+                        await asyncio.sleep(RETRY_PAUSE)
+                        data = await self._async_attempt(latest, retry=False)
+                    return data or self.data
         except Exception as err:
             self._reset_pairing_evidence()
             self._record_failure(err)

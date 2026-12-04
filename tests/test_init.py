@@ -41,6 +41,7 @@ from .conftest import (
     SERVICE_DATA_BUTTON,
     FakeProxyScanner,
     ReplayTransport,
+    service_info,
 )
 
 
@@ -731,3 +732,79 @@ async def test_two_pumps_run_independently(
     first.runtime_data.pause_polling()
     assert not first.runtime_data._needs_poll(first.runtime_data._last_service_info, 120)
     assert second.runtime_data._needs_poll(second.runtime_data._last_service_info, 120)
+
+
+@pytest.mark.parametrize("second_drops", [False, True])
+async def test_poll_reconnects_once_after_notification_loss(
+    hass, config_entry_basic, proxy, replay_transport_factory, second_drops
+):
+    lost = ConnectionLost("Notification subscription lost")
+    first = _FailingTransport(lost)
+    second = _FailingTransport(lost) if second_drops else replay_transport_factory()
+    with (
+        patch(COORDINATOR_TRANSPORT, side_effect=[first, second]) as construct,
+        patch("custom_components.grundfos_ble.coordinator.RETRY_PAUSE", 0),
+    ):
+        coordinator = await _loaded(hass, config_entry_basic, proxy)
+    assert construct.call_count == 2
+    assert coordinator.poll_count == 1
+    assert coordinator.consecutive_failures == int(second_drops)
+    assert coordinator.pairing_failures == 0
+    assert (coordinator.data.measurements is None) == second_drops
+
+
+@pytest.mark.parametrize("outcome", ["fresh", "cancel", "stale"])
+async def test_poll_queue_shares_fallback_radios_and_releases_waiters(
+    hass, config_entry_basic, replay_transport_factory, outcome
+):
+    addresses = [PUMP_ADDRESS, "00:00:00:00:00:02", "00:00:00:00:00:03"]
+    entries = [config_entry_basic] + [
+        MockConfigEntry(domain=DOMAIN, unique_id=a, data={**ENTRY_DATA, "address": a})
+        for a in addresses[1:]
+    ]
+    for entry in entries:
+        await _setup(hass, entry, replay_transport_factory)
+    a, b, c = (entry.runtime_data for entry in entries)
+    # Two different advertising sources can both fall back to the Athom.
+    infos = [
+        service_info(address=addr, source=src) for addr, src in zip(addresses, "ABC", strict=True)
+    ]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_first(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        return a.data
+
+    async with asyncio.timeout(3):
+        with (
+            patch.object(a, "_poll_sources", return_value={"A", "shared"}),
+            patch.object(b, "_poll_sources", return_value={"B", "shared"}),
+            patch.object(c, "_poll_sources", return_value={"C"}),
+            patch.object(a, "_async_attempt", side_effect=hold_first),
+            patch.object(b, "_async_attempt", return_value=b.data) as second,
+            patch.object(c, "_async_attempt", return_value=c.data) as independent,
+            patch.object(
+                bluetooth,
+                "async_last_service_info",
+                return_value=None if outcome == "stale" else infos[1],
+            ),
+        ):
+            first_task = asyncio.create_task(a._async_poll_pump(infos[0]))
+            await started.wait()
+            queued = asyncio.create_task(b._async_poll_pump(infos[1]))
+            await asyncio.sleep(0)
+            assert b._polling
+            assert b.poll_count == 0
+            await c._async_poll_pump(infos[2])
+            independent.assert_awaited_once()
+            second.assert_not_awaited()
+            if outcome == "cancel":
+                await b.async_stop_polling()
+                assert queued.cancelled()
+            release.set()
+            await first_task
+            if outcome != "cancel":
+                await queued
+            assert b.poll_count == second.await_count == int(outcome == "fresh")
+            assert not any(lock.locked() for lock in a._radio_locks.values())

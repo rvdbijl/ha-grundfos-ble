@@ -3,15 +3,16 @@
 import asyncio
 from dataclasses import replace
 from struct import unpack_from
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from bleak import BleakClient
 from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
 import pytest
 
 from custom_components.grundfos_ble.transport import BleTransport
 from grundfos_ble import GrundfosPump
-from grundfos_ble.exceptions import RequestTimeout
+from grundfos_ble.exceptions import ConnectionLost, GrundfosConnectionError, RequestTimeout
 from grundfos_ble.registry.alpha2go import MOTOR_STATE
 
 PIECES = tuple(
@@ -62,3 +63,25 @@ async def test_partial_reply_expires_and_cannot_complete_next_request():
             await pump.get_object(MOTOR_V2)
         client.disconnect.assert_awaited_once()
         assert not transport.is_connected
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Bluetooth GATT Error address=pump handle=27 error=133 description=Error", ConnectionLost),
+        ("Not connected", ConnectionLost),
+        ("Insufficient authentication", GrundfosConnectionError),
+    ],
+)
+async def test_subscribe_failure_translation(message, expected):
+    transport = BleTransport(BLEDevice("00:00:00:00:00:01", "Boiler", {}))
+    client = MagicMock(spec=BleakClient)
+    client.is_connected = True
+    client.start_notify = AsyncMock(side_effect=BleakError(message))
+    with (
+        patch.object(transport._link, "_connect_with_retries", AsyncMock(return_value=client)),
+        pytest.raises(expected) as raised,
+    ):
+        await transport.connect()
+    assert type(raised.value) is expected
+    client.disconnect.assert_awaited_once()

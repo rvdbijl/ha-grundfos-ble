@@ -6,6 +6,11 @@ Notable changes, newest first. The format follows
 
 ## [Unreleased]
 
+### RW fork 0.3.1b6
+
+- Queue pump polls that share a connectable Bluetooth adapter or proxy.
+- Retry a poll once on a fresh connection if its notification subscription loses the link.
+
 ### RW fork 0.3.1b5
 
 - Keep fragmented pump replies until the active request expires, including when a Bluetooth proxy delivers notifications more than half a second apart.
