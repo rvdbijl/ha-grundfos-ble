@@ -1,6 +1,7 @@
 """Replay the fragmented ALPHA 15-58FR Boiler Pump motor reply received via Athom."""
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from struct import unpack_from
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,10 +11,12 @@ from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 import pytest
 
-from custom_components.grundfos_ble.transport import BleTransport
+from custom_components.grundfos_ble.transport import BleTransport, connection_device
 from grundfos_ble import GrundfosPump
 from grundfos_ble.exceptions import ConnectionLost, GrundfosConnectionError, RequestTimeout
 from grundfos_ble.registry.alpha2go import MOTOR_STATE
+
+from .conftest import OTHER_SOURCE, PROXY_SOURCE, PUMP_ADDRESS, registered_proxy
 
 PIECES = tuple(
     bytes.fromhex(piece)
@@ -47,6 +50,52 @@ async def test_delayed_motor_reply():
     obj = await GrundfosPump(transport).get_object(MOTOR_V2)
     assert unpack_from(">f", obj.data, 12)[0] == pytest.approx(16.08, abs=0.01)
     assert unpack_from(">f", obj.data, 20)[0] == pytest.approx(3371, abs=0.5)
+
+
+async def test_ha_backend_and_connection_retries_use_the_selected_radio(hass, proxy):
+    proxy.inject(rssi=-22)
+    stronger_device = connection_device(hass, PUMP_ADDRESS, PROXY_SOURCE)
+    with registered_proxy(hass, OTHER_SOURCE, "pump proxy") as selected:
+        selected.inject(rssi=-78)
+        backend = selected.connector.client.return_value
+        backend.connect = AsyncMock(side_effect=[BleakError("simulated link loss"), None])
+        backend.disconnect = AsyncMock()
+        backend.is_connected = True
+        transport = BleTransport(
+            stronger_device, adapter_source=OTHER_SOURCE, max_attempts=2, pairing=True
+        )
+        with patch.object(transport._link, "_subscribe", new_callable=AsyncMock):
+            await transport.connect()
+        try:
+            assert transport.last_source == OTHER_SOURCE
+            assert backend.connect.await_count == 2
+            assert all(call.args[0] is True for call in backend.connect.await_args_list)
+            for call in selected.connector.client.call_args_list:
+                assert call.args[0].details["source"] == OTHER_SOURCE
+            proxy.connector.client.assert_not_called()
+        finally:
+            await transport.disconnect()
+
+
+@pytest.mark.parametrize("offline", [True, False], ids=["removed", "slots-full"])
+async def test_pinned_link_fails_closed(hass, proxy, offline):
+    proxy.inject(rssi=-22)
+    device = connection_device(hass, PUMP_ADDRESS, PROXY_SOURCE)
+    radio = (
+        nullcontext()
+        if offline
+        else registered_proxy(hass, OTHER_SOURCE, "busy proxy", can_connect=lambda: False)
+    )
+    with radio as selected:
+        if selected is not None:
+            selected.inject(rssi=-78)
+        transport = BleTransport(device, adapter_source=OTHER_SOURCE, max_attempts=2)
+        with pytest.raises(GrundfosConnectionError):
+            await transport.connect()
+        assert transport.last_source is None
+        proxy.connector.client.assert_not_called()
+        if selected is not None:
+            selected.connector.client.assert_not_called()
 
 
 async def test_partial_reply_expires_and_cannot_complete_next_request():

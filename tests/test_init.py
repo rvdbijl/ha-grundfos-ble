@@ -29,6 +29,7 @@ from custom_components.grundfos_ble.const import (
     DOMAIN,
     FAILURES_BEFORE_UNAVAILABLE,
     MAX_PAIRING_FAILURES,
+    OPT_ADAPTER_SOURCE,
     OPT_SCAN_INTERVAL,
     RETRY_PAUSE,
 )
@@ -36,11 +37,13 @@ from grundfos_ble import ConnectionLost, GrundfosConnectionError, PairingRequire
 
 from .conftest import (
     ENTRY_DATA,
+    OTHER_SOURCE,
     PUMP_ADDRESS,
     PUMP_NAME,
     SERVICE_DATA_BUTTON,
     FakeProxyScanner,
     ReplayTransport,
+    registered_proxy,
     service_info,
 )
 
@@ -597,6 +600,53 @@ async def test_stale_adverts_clear_the_readings(
     state = hass.states.get("sensor.test_pump_flow")
     assert state is not None
     assert state.state == STATE_UNAVAILABLE
+
+
+async def test_adapter_loss_and_return_while_a_stronger_proxy_hears_the_pump(
+    hass, proxy, config_entry_basic, replay_transport_factory, close_stale_connections
+):
+    entry = config_entry_basic
+    entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(entry, options={OPT_ADAPTER_SOURCE: OTHER_SOURCE})
+
+    def replay(device, *, adapter_source, **kwargs):
+        assert adapter_source == device.details["source"] == OTHER_SOURCE
+        transport = replay_transport_factory(device, **kwargs)
+        transport.last_source = adapter_source
+        return transport
+
+    power = "sensor.test_pump_power"
+    with patch(COORDINATOR_TRANSPORT, side_effect=replay) as build:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data
+        proxy.inject(rssi=-22)
+        await hass.async_block_till_done()
+        assert hass.states.get(power).state == STATE_UNAVAILABLE
+        build.assert_not_called()
+
+        with registered_proxy(hass, OTHER_SOURCE, "pump proxy") as selected:
+            selected.inject(rssi=-78)
+            await hass.async_block_till_done()
+            assert float(hass.states.get(power).state) == pytest.approx(4.01, abs=0.01)
+            assert coordinator.last_poll_source == OTHER_SOURCE
+
+        coordinator._async_tick(utcnow())
+        proxy.inject(rssi=-20)
+        await hass.async_block_till_done()
+        assert hass.states.get(power).state == STATE_UNAVAILABLE
+        assert not coordinator.connected
+        assert build.call_count == 1
+
+        coordinator._last_poll = monotonic_time_coarse() - 65
+        with registered_proxy(hass, OTHER_SOURCE, "renamed pump proxy") as returned:
+            returned.inject(rssi=-79)
+            async_fire_time_changed(hass, utcnow() + timedelta(seconds=30))
+            await hass.async_block_till_done(wait_background_tasks=True)
+            assert coordinator.connected
+            assert float(hass.states.get(power).state) == pytest.approx(4.01, abs=0.01)
+            assert build.call_count == 2
+    close_stale_connections.assert_not_awaited()
 
 
 async def test_scanner_expiry_also_clears_the_readings(

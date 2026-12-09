@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -19,11 +20,13 @@ from custom_components.grundfos_ble.const import (
     CONF_PAIRED_SOURCE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    OPT_ADAPTER_SOURCE,
     OPT_SCAN_INTERVAL,
 )
 from grundfos_ble import ConnectionLost, GrundfosConnectionError, PairingRequired, RequestTimeout
 
 from .conftest import (
+    OTHER_SOURCE,
     PROXY_SOURCE,
     PUMP_ADDRESS,
     PUMP_NAME,
@@ -32,6 +35,7 @@ from .conftest import (
     SERVICE_DATA_IDLE,
     SERVICE_DATA_OTHER_PUMP,
     FakeProxyScanner,
+    registered_proxy,
     service_info,
 )
 
@@ -54,9 +58,13 @@ async def _start_bluetooth_flow(hass: HomeAssistant) -> dict[str, Any]:
     return result
 
 
-async def _run_pairing(hass: HomeAssistant, flow_id: str) -> dict[str, Any]:
+async def _run_pairing(
+    hass: HomeAssistant, flow_id: str, adapter: str | None = None
+) -> dict[str, Any]:
     """Submit the confirm form, let the progress task finish, and continue."""
-    result = await hass.config_entries.flow.async_configure(flow_id, {})
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {OPT_ADAPTER_SOURCE: adapter} if adapter else {}
+    )
     assert result["type"] is FlowResultType.SHOW_PROGRESS
     assert result["step_id"] == "pair"
     assert result["progress_action"] == "pair"
@@ -106,6 +114,74 @@ async def test_a_working_bond_is_never_removed(
     remove.assert_not_awaited()
 
 
+async def test_reconfigure_only_saves_the_confirmed_adapter(
+    hass: HomeAssistant,
+    proxy: FakeProxyScanner,
+    config_entry: MockConfigEntry,
+    mock_pairing: dict[str, Any],
+) -> None:
+    config_entry.add_to_hass(hass)
+    old_data = dict(config_entry.data)
+    proxy.inject(rssi=-22)
+    with registered_proxy(hass, OTHER_SOURCE, "selected pump proxy") as selected:
+        selected.inject(rssi=-78)
+        result = await config_entry.start_reconfigure_flow(hass)
+        result = await _run_pairing(hass, result["flow_id"], OTHER_SOURCE)
+        assert result["errors"] == {"base": "adapter_unverified"}
+        assert config_entry.data == old_data
+        assert OPT_ADAPTER_SOURCE not in config_entry.options
+        mock_pairing["transport"].last_source = OTHER_SOURCE
+        result = await _run_pairing(hass, result["flow_id"])
+    assert result["reason"] == "reconfigure_successful"
+    assert config_entry.options[OPT_ADAPTER_SOURCE] == OTHER_SOURCE
+    assert config_entry.data[CONF_PAIRED_SOURCE] == OTHER_SOURCE
+    for call in mock_pairing["build_transport"].call_args_list:
+        assert call.args[0].details["source"] == OTHER_SOURCE
+        assert call.kwargs["adapter_source"] == OTHER_SOURCE
+
+
+async def test_set_adapter_before_pairing_a_powered_off_pump(
+    hass: HomeAssistant, config_entry: MockConfigEntry, mock_pairing: dict[str, Any]
+) -> None:
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    with registered_proxy(hass, OTHER_SOURCE, "new pump proxy"):
+        result = await hass.config_entries.options.async_init(config_entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {OPT_ADAPTER_SOURCE: OTHER_SOURCE, OPT_SCAN_INTERVAL: 120}
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done()
+        assert config_entry.runtime_data.adapter_source == OTHER_SOURCE
+        assert config_entry.runtime_data.scan_interval == 120
+    assert config_entry.data[CONF_PAIRED_SOURCE] == PROXY_SOURCE
+    result = await config_entry.start_reauth_flow(hass)
+    assert result["errors"] == {"base": "adapter_unavailable"}
+    mock_pairing["transport"].connect.assert_not_awaited()
+
+
+async def test_button_presses_only_count_on_selected_adapter(
+    hass: HomeAssistant, proxy: FakeProxyScanner
+) -> None:
+    proxy.inject(service_data=SERVICE_DATA_BUTTON, rssi=-22)
+    with registered_proxy(hass, OTHER_SOURCE, "selected pump proxy") as selected:
+        selected.inject(rssi=-78)
+        listener = hass.async_create_task(
+            _async_wait_for_button(hass, PUMP_ADDRESS, 0, hass.loop.time() + 2, OTHER_SOURCE)
+        )
+        await asyncio.sleep(0)
+        proxy.inject(service_data=SERVICE_DATA_BUTTON, rssi=-22)
+        await asyncio.sleep(0)
+        assert not listener.done()
+        selected.inject(service_data=SERVICE_DATA_BUTTON, rssi=-78)
+        assert (await listener).source == OTHER_SOURCE
+        # The selected scanner's own cache keeps the timestamp if the button preceded the listener.
+        cached = await _async_wait_for_button(
+            hass, PUMP_ADDRESS, 0, hass.loop.time() + 2, OTHER_SOURCE
+        )
+        assert cached.time == listener.result().time
+
+
 async def test_a_stale_local_bond_is_removed_inside_the_window_and_pairing_retried(
     hass: HomeAssistant, proxy: FakeProxyScanner, mock_pairing: dict[str, Any]
 ) -> None:
@@ -136,6 +212,25 @@ async def test_no_bond_is_removed_once_the_window_has_closed(
         result = await _run_pairing(hass, result["flow_id"])
     assert result["errors"] == {"base": "window_missed"}
     remove.assert_not_awaited()
+
+
+async def test_stale_bond_recovery_only_touches_the_selected_adapter(
+    hass: HomeAssistant, proxy: FakeProxyScanner, mock_pairing: dict[str, Any]
+) -> None:
+    proxy.inject(service_data=SERVICE_DATA_BUTTON, rssi=-22)
+    with registered_proxy(hass, OTHER_SOURCE, "pump proxy") as selected:
+        selected.inject(service_data=SERVICE_DATA_BUTTON, rssi=-78)
+        mock_pairing["transport"].last_source = OTHER_SOURCE
+        mock_pairing["transport"].connect.side_effect = [PairingRequired("refused"), None]
+        result = await _start_bluetooth_flow(hass)
+        with patch(
+            "custom_components.grundfos_ble.config_flow.remove_bluez_bond", return_value=True
+        ) as remove:
+            result = await _run_pairing(hass, result["flow_id"], OTHER_SOURCE)
+        assert result["type"] == FlowResultType.CREATE_ENTRY
+        assert result["result"].options[OPT_ADAPTER_SOURCE] == OTHER_SOURCE
+        remove.assert_awaited_once()
+        assert remove.await_args.args[0].details["source"] == OTHER_SOURCE
 
 
 async def test_duplicate_is_refused(hass: HomeAssistant, config_entry: MockConfigEntry) -> None:

@@ -35,9 +35,7 @@ This project has nothing to do with Grundfos.
   device with `bluetooth_proxy:` works (it makes connections unless you turn that off). The
   connection has to come up within about three seconds of you pressing the pump's button, so
   a weak or distant proxy won't do. Shelly devices only pass on what they hear and can't
-  connect, so they can't be used for this pump. **One connecting proxy that's clearly closest
-  to the pump** works best: the pairing belongs to the proxy that made it, and Home Assistant
-  might try a different one.
+  connect. When several adapters hear the pump, you can select the one that should hold its bond.
 - An ESPHome on that proxy that's new enough to pair, and not one built with ESP-IDF 5.5.6
   (ESPHome 2026.10), which forgets a pairing after one connection. The integration opens a
   repair issue if it spots either.
@@ -62,11 +60,11 @@ from PyPI by itself.
 1. Home Assistant finds the pump on its own (Settings → Devices & services shows it under the
    name you gave it in Grundfos GO). Select *Add*. You can also add it by hand with *Add
    integration* → Grundfos Bluetooth.
-2. The first screen lists the proxies that hear the pump, and which of them can connect to it.
-   If none can, sort that out first.
+2. Under **Bluetooth adapter**, choose the adapter that should pair with this pump and handle
+   its future connections. **Automatic (Home Assistant)** lets HA choose for each connection.
 3. Select *Submit*. A waiting screen comes up. **Now press the Bluetooth button on the pump.**
    The pump accepts pairing for about three seconds after the press. As soon as the integration
-   sees the pump announce the press, it connects through the strongest proxy, pairs, reads the
+   sees the pump announce the press, it connects through the chosen adapter, pairs, reads the
    pump's identity and checks which optional values it has.
 4. If you missed the window (the screen tells you), submit again and press the button as soon
    as the waiting screen is back. Pressing it before the screen appears doesn't work.
@@ -78,10 +76,8 @@ The pairing (the bond) is stored **on the proxy that paired**. That means:
 - The pump can keep more than one bond. In testing, pairing the Grundfos GO app on a phone
   didn't disturb Home Assistant's bond, and the phone reconnected later without a button press.
   Nobody knows how many bonds it can keep.
-- If you move, replace or re-flash the proxy, use *Reconfigure* on the integration to pair the
-  new one. Home Assistant picks the proxy by signal strength and recent failures. A proxy
-  without a bond gets turned away and Home Assistant moves on, so the odd failed reading is
-  normal when several proxies hear the pump. Keeping one clearly closest avoids it.
+- If you replace the proxy, use *Reconfigure* on the pump entry, select the replacement and
+  complete pairing. The entry records the adapter that completed the handshake.
 - While the Grundfos GO app is connected, the pump stops advertising, so Home Assistant shows it
   as unavailable. It comes back about a minute after the app disconnects. Use *Disconnect* in
   the app rather than just closing it. While Home Assistant is connected (a few seconds per
@@ -128,9 +124,11 @@ To use these controls, install this fork's component.
 
 ## Options
 
-*Configure* → poll interval, 15–600 s (60 s by default). Each reading opens a short connection,
-and the integration only polls while the pump is advertising, so a pump switched off by its
-thermostat costs nothing.
+Use *Configure* to set the polling interval (15–600 s, default 60 s) or assign a Bluetooth
+adapter before pairing. The selection applies to this pump's pairing, retries, readings and
+controls. If the selected adapter goes offline or stops hearing the pump, readings become
+unavailable. Polling resumes through the same adapter when it hears the pump again.
+Existing entries use automatic routing until you choose an adapter.
 
 ## How data is updated
 

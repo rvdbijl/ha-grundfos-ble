@@ -19,6 +19,7 @@ from .const import (
     CONF_PAIRED_SOURCE,
     CONF_SERIAL_NUMBER,
     CONF_UNIT_NAME,
+    OPT_ADAPTER_SOURCE,
 )
 from .coordinator import GrundfosConfigEntry
 from .redact import REDACTED, redact_address, scrub, scrub_scanners
@@ -93,6 +94,9 @@ async def async_get_config_entry_diagnostics(
     entry_data[CONF_ADDRESS] = redact_address(address)
     if isinstance(paired := entry_data.get(CONF_PAIRED_SOURCE), str):
         entry_data[CONF_PAIRED_SOURCE] = scrub(paired)
+    options = dict(entry.options)
+    if isinstance(adapter := options.get(OPT_ADAPTER_SOURCE), str):
+        options[OPT_ADAPTER_SOURCE] = scrub(adapter)
     scanners = [
         {
             "source": redact_address(device.scanner.source),
@@ -107,7 +111,7 @@ async def async_get_config_entry_diagnostics(
         info = bluetooth.async_last_service_info(hass, address, connectable=False)
         raw = None if info is None else info.service_data.get(GRUNDFOS_SERVICE_UUID)
         return {
-            "entry": {"data": entry_data, "options": dict(entry.options)},
+            "entry": {"data": entry_data, "options": options},
             "bluetooth": {
                 "scanners_hearing_the_pump": scanners,
                 "advertisement": None if raw is None else raw.hex(" "),
@@ -117,7 +121,7 @@ async def async_get_config_entry_diagnostics(
     coordinator = entry.runtime_data
     advertisement = coordinator.advertisement
     return {
-        "entry": {"data": entry_data, "options": dict(entry.options)},
+        "entry": {"data": entry_data, "options": options},
         "bluetooth": {
             "available": coordinator.available,
             "last_rssi": coordinator.rssi,

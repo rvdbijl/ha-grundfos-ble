@@ -6,6 +6,10 @@ Notable changes, newest first. The format follows
 
 ## [Unreleased]
 
+### RW fork 0.3.1b7
+
+- Select a Bluetooth adapter per pump for pairing, polling and controls. A pump assigned to an offline adapter becomes unavailable and resumes polling when that adapter returns.
+
 ### RW fork 0.3.1b6
 
 - Queue pump polls that share a connectable Bluetooth adapter or proxy.

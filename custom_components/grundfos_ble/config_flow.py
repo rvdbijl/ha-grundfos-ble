@@ -2,8 +2,8 @@
 
 Pairing is the whole difficulty. The pump accepts SMP pairing only for about three seconds
 after its Bluetooth button is pressed, which it signals with a flag in its advertisement.
-The ``pair`` progress step waits for that flag, connects at once through whichever proxy
-Home Assistant picks (the strongest; the caller cannot choose), pairs, and uses the same
+The ``pair`` progress step waits for that flag, connects through the selected adapter
+or Home Assistant's automatic route, pairs, and uses the same
 connection to read the identity and probe the optional objects. The same step serves
 reauthentication (the bond was lost) and reconfiguration (re-pair on demand after moving a proxy).
 A local BlueZ adapter is made to forget its bond only when the pump refuses it inside a fresh
@@ -28,7 +28,7 @@ from homeassistant.config_entries import (
     ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlow,
+    OptionsFlowWithReload,
 )
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
@@ -56,6 +56,7 @@ from grundfos_ble import (
 )
 
 from .const import (
+    AUTOMATIC_ADAPTER,
     BUTTON_FLAG_MAX_AGE,
     BUTTON_WAIT_TIMEOUT,
     BUTTON_WINDOW,
@@ -76,12 +77,13 @@ from .const import (
     DOMAIN,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
+    OPT_ADAPTER_SOURCE,
     OPT_SCAN_INTERVAL,
     PAIR_CONNECT_TIMEOUT,
 )
 from .coordinator import GrundfosCoordinator
 from .redact import redact_address, scrub
-from .transport import BleTransport
+from .transport import BleTransport, connection_device, last_advertisement
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -148,6 +150,30 @@ def _passive_scanners(hass: HomeAssistant, address: str) -> list[str]:
     ]
 
 
+def _adapter_field(hass: HomeAssistant, current: str | None) -> dict[Any, Any]:
+    choices = {AUTOMATIC_ADAPTER: "Automatic (Home Assistant)"}
+    for scanner in bluetooth.async_current_scanners(hass):
+        if scanner.connectable:
+            name = scanner.name.removesuffix(f" ({scanner.source})")
+            choices[scanner.source] = f"{name} ({scanner.source})"
+    if current:
+        choices.setdefault(current, f"{current} (offline)")
+    return {
+        probatio.Required(OPT_ADAPTER_SOURCE, default=current or AUTOMATIC_ADAPTER): probatio.In(
+            choices
+        )
+    }
+
+
+def _adapter_options(options: Mapping[str, Any], selected: str | None) -> dict[str, Any]:
+    updated = dict(options)
+    if selected and selected != AUTOMATIC_ADAPTER:
+        updated[OPT_ADAPTER_SOURCE] = selected
+    else:
+        updated.pop(OPT_ADAPTER_SOURCE, None)
+    return updated
+
+
 @callback
 def _fresh_button_press(service_info: BluetoothServiceInfoBleak) -> bool:
     """Return True for an advertisement with the button flag that is not a stale replay."""
@@ -158,7 +184,11 @@ def _fresh_button_press(service_info: BluetoothServiceInfoBleak) -> bool:
 
 
 async def _async_wait_for_button(
-    hass: HomeAssistant, address: str, after: float, deadline: float
+    hass: HomeAssistant,
+    address: str,
+    after: float,
+    deadline: float,
+    source: str | None = None,
 ) -> BluetoothServiceInfoBleak:
     """Wait for fresh, connectable button data, including repeated identical packets."""
     received: asyncio.Future[BluetoothServiceInfoBleak] = hass.loop.create_future()
@@ -168,6 +198,7 @@ async def _async_wait_for_button(
         if (
             not received.done()
             and info.connectable
+            and (source is None or info.source == source)
             and info.time > after
             and _fresh_button_press(info)
         ):
@@ -179,7 +210,7 @@ async def _async_wait_for_button(
     cancel = bluetooth.async_register_advertisement_callback(hass, on_advert, address)
     scan = hass.async_create_task(bluetooth.async_request_active_scan(hass, remaining))
     try:
-        if info := bluetooth.async_last_service_info(hass, address, connectable=True):
+        if info := last_advertisement(hass, address, source):
             on_advert(info)
         async with asyncio.timeout_at(deadline):
             return await received
@@ -188,9 +219,9 @@ async def _async_wait_for_button(
         scan.cancel()
 
 
-def _button_window_open(hass: HomeAssistant, address: str) -> bool:
+def _button_window_open(hass: HomeAssistant, address: str, source: str | None = None) -> bool:
     """Return True while the pump still advertises the button flag (about four seconds)."""
-    info = bluetooth.async_last_service_info(hass, address, connectable=True)
+    info = last_advertisement(hass, address, source)
     if info is None:
         return False
     advertisement = parse_advertisement(info.service_data.get(GRUNDFOS_SERVICE_UUID, b""))
@@ -256,6 +287,7 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
         self._pair_task: asyncio.Task[PairOutcome] | None = None
         self._outcome: PairOutcome | None = None
         self._entry: ConfigEntry | None = None
+        self._adapter_source: str | None = None
         self._collect = False
         """True when the user chose to add an unsupported pump for data collection."""
         self._unsupported: set[str] = set()
@@ -347,23 +379,7 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Explain the button press; refuse to start without a connectable proxy."""
-        assert self._address is not None
-        errors: dict[str, str] = {}
-        connectable = _connectable_scanners(self.hass, self._address)
-        if not connectable:
-            errors["base"] = "no_connectable_proxy"
-        elif user_input is not None:
-            return await self.async_step_pair()
-        return self.async_show_form(
-            step_id="bluetooth_confirm",
-            errors=errors,
-            description_placeholders={
-                "name": self._name or self._address,
-                "address": self._address,
-                "connectable": ", ".join(connectable) or "none",
-                "passive": ", ".join(_passive_scanners(self.hass, self._address)) or "none",
-            },
-        )
+        return await self._async_confirm_adapter("bluetooth_confirm", user_input)
 
     # -- pairing -------------------------------------------------------------------------------
 
@@ -400,10 +416,15 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
         if self._entry is not None:
             reason = "reauth_successful" if self.source == "reauth" else "reconfigure_successful"
             return self.async_update_reload_and_abort(
-                self._entry, data_updates=outcome.data, reason=reason
+                self._entry,
+                data_updates=outcome.data,
+                options=_adapter_options(self._entry.options, self._adapter_source),
+                reason=reason,
             )
         title = outcome.name or self._name or self._address or "Grundfos pump"
-        return self.async_create_entry(title=title, data=outcome.data)
+        return self.async_create_entry(
+            title=title, data=outcome.data, options=_adapter_options({}, self._adapter_source)
+        )
 
     async def async_step_pair_failed(
         self, user_input: dict[str, Any] | None = None
@@ -414,7 +435,11 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
     async def _async_pair(self, address: str) -> PairOutcome:
         """Run the pairing task with polling held off; it reports through the outcome."""
         coordinator: GrundfosCoordinator | None = None
-        if self._entry is not None and self._entry.state is ConfigEntryState.LOADED:
+        if (
+            self._entry is not None
+            and self._entry.state is ConfigEntryState.LOADED
+            and isinstance(getattr(self._entry, "runtime_data", None), GrundfosCoordinator)
+        ):
             coordinator = self._entry.runtime_data
             coordinator.pause_polling()
         try:
@@ -435,8 +460,15 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
         outcome = PairOutcome(error="button_timeout")
         while self.hass.loop.time() < deadline:
             try:
-                advert = await _async_wait_for_button(self.hass, address, after, deadline)
+                advert = await _async_wait_for_button(
+                    self.hass, address, after, deadline, self._adapter_source
+                )
             except TimeoutError:
+                if (
+                    self._adapter_source
+                    and connection_device(self.hass, address, self._adapter_source) is None
+                ):
+                    return PairOutcome(error="adapter_unavailable")
                 break
             if self.hass.loop.time() >= deadline:
                 break
@@ -453,29 +485,32 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def _async_pair_once(self, address: str, *, first_attempt: bool) -> PairOutcome:
         """Try one qualifying advertisement and finish the probe if pairing succeeds."""
-        device = bluetooth.async_ble_device_from_address(self.hass, address, connectable=True)
+        device = connection_device(self.hass, address, self._adapter_source)
         if device is None:
-            return PairOutcome(error="no_connectable_proxy")
+            return PairOutcome(
+                error="adapter_unavailable" if self._adapter_source else "no_connectable_proxy"
+            )
         transport = BleTransport(
             device,
             name=self._name,
             max_attempts=1,
             connect_timeout=PAIR_CONNECT_TIMEOUT,
             pairing=True,
-            device_callback=lambda: bluetooth.async_ble_device_from_address(
-                self.hass, address, connectable=True
-            ),
+            adapter_source=self._adapter_source,
+            device_callback=lambda: connection_device(self.hass, address, self._adapter_source),
         )
         recorder = Recorder(transport)
         pump = GrundfosPump(recorder)
         started = time.monotonic()
 
         def source() -> str:
+            if self._adapter_source:
+                return transport.last_source or "unknown"
             return transport.last_source or _likely_path(self.hass, address) or "unknown"
 
         def logged() -> str:
             """Return the path for the log, its address shortened to the last two bytes."""
-            return redact_address(transport.last_source or _likely_path(self.hass, address))
+            return redact_address(source())
 
         def missed() -> PairOutcome:
             return PairOutcome(
@@ -542,6 +577,8 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
         finally:
             await transport.disconnect()
 
+        if self._adapter_source is not None and transport.last_source != self._adapter_source:
+            return PairOutcome(error="adapter_unverified")
         lines = capture_lines(identity, recorder)
         if identity.profile is None:
             if not self._collect:
@@ -603,13 +640,19 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
         try:
             await transport.connect()
         except PairingRequired:
-            if not first_attempt or not _button_window_open(self.hass, address):
+            if not first_attempt or not _button_window_open(
+                self.hass, address, self._adapter_source
+            ):
                 raise
             removed = False
             for scanner_device in bluetooth.async_scanner_devices_by_address(
                 self.hass, address, connectable=True
             ):
-                removed |= await remove_bluez_bond(scanner_device.ble_device)
+                if (
+                    self._adapter_source is None
+                    or scanner_device.scanner.source == self._adapter_source
+                ):
+                    removed |= await remove_bluez_bond(scanner_device.ble_device)
             if not removed:
                 raise
             _LOGGER.debug(
@@ -631,7 +674,7 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Check the pump is in range, then run the pairing step."""
-        return await self._async_step_repair("reauth_confirm", user_input)
+        return await self._async_confirm_adapter("reauth_confirm", user_input)
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
@@ -642,40 +685,67 @@ class GrundfosConfigFlow(ConfigFlow, domain=DOMAIN):
             self._address = self._entry.data[CONF_ADDRESS]
             self._collect = bool(self._entry.data.get(CONF_COLLECT_ONLY))
             self._name = self._entry.title
-        return await self._async_step_repair("reconfigure", user_input)
+        return await self._async_confirm_adapter("reconfigure", user_input)
 
-    async def _async_step_repair(
+    async def _async_confirm_adapter(
         self, step_id: str, user_input: dict[str, Any] | None
     ) -> ConfigFlowResult:
         assert self._address is not None
+        current = self._entry.options.get(OPT_ADAPTER_SOURCE) if self._entry else None
+        selected = (user_input or {}).get(OPT_ADAPTER_SOURCE, current)
+        self._adapter_source = None if selected == AUTOMATIC_ADAPTER else selected
         errors: dict[str, str] = {}
-        if bluetooth.async_last_service_info(self.hass, self._address, connectable=False) is None:
+        connectable = _connectable_scanners(self.hass, self._address)
+        if (
+            self._adapter_source
+            and connection_device(self.hass, self._address, self._adapter_source) is None
+        ):
+            errors["base"] = "adapter_unavailable"
+        elif (
+            self._entry
+            and bluetooth.async_last_service_info(self.hass, self._address, connectable=False)
+            is None
+        ):
             errors["base"] = "no_longer_in_range"
-        elif not _connectable_scanners(self.hass, self._address):
+        elif not connectable:
             errors["base"] = "no_connectable_proxy"
         elif user_input is not None:
             return await self.async_step_pair()
+        placeholders = {
+            "name": self._name or self._address,
+            "connectable": ", ".join(connectable) or "none",
+        }
+        if step_id == "bluetooth_confirm":
+            placeholders.update(
+                address=self._address,
+                passive=", ".join(_passive_scanners(self.hass, self._address)) or "none",
+            )
         return self.async_show_form(
             step_id=step_id,
             errors=errors,
-            description_placeholders={
-                "name": self._name or self._address,
-                "connectable": ", ".join(_connectable_scanners(self.hass, self._address)) or "none",
-            },
+            data_schema=probatio.Schema(_adapter_field(self.hass, self._adapter_source)),
+            description_placeholders=placeholders,
         )
 
 
-class GrundfosOptionsFlow(OptionsFlow):
-    """Poll interval."""
+class GrundfosOptionsFlow(OptionsFlowWithReload):
+    """Polling interval and Bluetooth adapter."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Show and store the options."""
+        current = self.config_entry.options.get(OPT_ADAPTER_SOURCE)
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            options = _adapter_options(
+                {**self.config_entry.options, **user_input},
+                user_input.get(OPT_ADAPTER_SOURCE, current),
+            )
+            self.automatic_reload = options.get(OPT_ADAPTER_SOURCE) != current
+            return self.async_create_entry(data=options)
         return self.async_show_form(
             step_id="init",
             data_schema=probatio.Schema(
                 {
+                    **_adapter_field(self.hass, current),
                     probatio.Required(
                         OPT_SCAN_INTERVAL,
                         default=self.config_entry.options.get(
@@ -689,7 +759,7 @@ class GrundfosOptionsFlow(OptionsFlow):
                             unit_of_measurement="s",
                             mode=selector.NumberSelectorMode.SLIDER,
                         )
-                    )
+                    ),
                 }
             ),
         )

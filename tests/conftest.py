@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
+from contextlib import contextmanager
 import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -33,6 +34,7 @@ from grundfos_ble.testing import load_fixture
 PUMP_ADDRESS = "AA:BB:CC:DD:12:34"
 PUMP_NAME = "Test pump"
 PROXY_SOURCE = "00:11:22:33:AA:01"
+OTHER_SOURCE = "00:11:22:33:AA:02"
 PROXY_NAME = "esphome-proxy-aa01"
 GRUNDFOS_UUID = "0000fe5d-0000-1000-8000-00805f9b34fb"
 SERVICE_DATA_IDLE = bytes.fromhex("03010034060630001234")
@@ -84,16 +86,24 @@ class FakeProxyScanner(BaseHaRemoteScanner):
         )
 
 
+@contextmanager
+def registered_proxy(
+    hass: HomeAssistant, source: str, name: str, *, can_connect: Callable[[], bool] = lambda: True
+) -> Generator[FakeProxyScanner]:
+    connector = HaBluetoothConnector(client=MagicMock(), source=source, can_connect=can_connect)
+    scanner = FakeProxyScanner(source, name, connector, True)
+    unregister = bluetooth.async_register_scanner(hass, scanner, connection_slots=3)
+    try:
+        yield scanner
+    finally:
+        unregister()
+
+
 @pytest.fixture
 def proxy(hass: HomeAssistant) -> Generator[FakeProxyScanner]:
     """Register a connectable fake proxy with three connection slots."""
-    connector = HaBluetoothConnector(
-        client=MagicMock(), source=PROXY_SOURCE, can_connect=lambda: True
-    )
-    scanner = FakeProxyScanner(PROXY_SOURCE, PROXY_NAME, connector, True)
-    unregister = bluetooth.async_register_scanner(hass, scanner, connection_slots=3)
-    yield scanner
-    unregister()
+    with registered_proxy(hass, PROXY_SOURCE, PROXY_NAME) as scanner:
+        yield scanner
 
 
 def service_info(
@@ -237,13 +247,21 @@ def mock_pairing() -> Generator[dict[str, Any]]:
     pump.read_identity = AsyncMock(return_value=identity)
     pump.probe_capabilities = AsyncMock(return_value=probe)
 
-    async def button(_hass: HomeAssistant, _address: str, after: float, _deadline: float) -> Any:
+    async def button(
+        _hass: HomeAssistant,
+        _address: str,
+        after: float,
+        _deadline: float,
+        _source: str | None = None,
+    ) -> Any:
         if after:
             raise TimeoutError
         return service_info(SERVICE_DATA_BUTTON)
 
     with (
-        patch("custom_components.grundfos_ble.config_flow.BleTransport", return_value=transport),
+        patch(
+            "custom_components.grundfos_ble.config_flow.BleTransport", return_value=transport
+        ) as build_transport,
         patch("custom_components.grundfos_ble.config_flow.GrundfosPump", return_value=pump),
         patch(
             "custom_components.grundfos_ble.config_flow._async_wait_for_button",
@@ -251,6 +269,7 @@ def mock_pairing() -> Generator[dict[str, Any]]:
         ) as wait_for_button,
     ):
         yield {
+            "build_transport": build_transport,
             "transport": transport,
             "pump": pump,
             "identity": identity,

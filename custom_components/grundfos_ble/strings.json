@@ -18,6 +18,8 @@
       },
       "bluetooth_confirm": {
         "title": "Pair with {name}",
+        "data": {"adapter_source": "Bluetooth adapter"},
+        "data_description": {"adapter_source": "Choose the adapter for pairing, readings and controls. Automatic lets Home Assistant choose."},
         "description": "After you submit this form, press the Bluetooth button on the pump. The pump accepts pairing for only about three seconds after the press, so press it once the waiting screen appears, not before.\n\nAddress: {address}\nConnectable proxies hearing the pump: {connectable}\nPassive scanners hearing the pump (cannot connect): {passive}"
       },
       "pair_failed": {
@@ -26,17 +28,23 @@
       },
       "reauth_confirm": {
         "title": "Pair {name} again",
+        "data": {"adapter_source": "Bluetooth adapter"},
+        "data_description": {"adapter_source": "Choose the adapter for pairing, readings and controls. Automatic lets Home Assistant choose."},
         "description": "The pump no longer accepts the encrypted link from Home Assistant. This is expected when the proxy holding the pairing was replaced or wiped. Submit, then press the pump's Bluetooth button.\n\nConnectable proxies hearing the pump: {connectable}"
       },
       "reconfigure": {
         "title": "Pair {name} again",
-        "description": "Pair the pump with the proxy that now hears it best. Submit, then press the pump's Bluetooth button.\n\nConnectable proxies hearing the pump: {connectable}"
+        "data": {"adapter_source": "Bluetooth adapter"},
+        "data_description": {"adapter_source": "Choose the adapter for pairing, readings and controls. Automatic lets Home Assistant choose."},
+        "description": "Choose the adapter, submit, then press the pump's Bluetooth button when the waiting screen appears.\n\nConnectable proxies hearing the pump: {connectable}"
       }
     },
     "progress": {
       "pair": "Press the Bluetooth button on {name} now. Waiting up to a minute for the pump to open its pairing window, then connecting."
     },
     "error": {
+      "adapter_unavailable": "The selected Bluetooth adapter cannot currently hear this pump. Check that the adapter and pump are powered and in range.",
+      "adapter_unverified": "The pairing adapter could not be verified. Try pairing again.",
       "no_connectable_proxy": "No Bluetooth proxy that can make connections hears this pump. An ESPHome proxy with active connections enabled is needed within a few metres of the pump; Shelly devices only listen.",
       "button_timeout": "The pump did not report a button press within a minute.",
       "window_missed": "The pump refused pairing: the connection through {source} took {seconds} s and arrived after the three-second window, or the button was pressed too early. Try again and press the button as soon as the waiting screen shows.",
@@ -58,11 +66,13 @@
   "options": {
     "step": {
       "init": {
-        "title": "Polling",
+        "title": "Bluetooth and polling",
         "data": {
+          "adapter_source": "Bluetooth adapter",
           "scan_interval": "Seconds between readings"
         },
         "data_description": {
+          "adapter_source": "Choose the adapter for this pump. Readings become unavailable if it goes offline and resume when it returns. Use Reconfigure to pair with a different adapter.",
           "scan_interval": "Each reading opens a short Bluetooth connection, usually a few seconds long. While Home Assistant is connected the Grundfos GO app cannot connect."
         }
       }

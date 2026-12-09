@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from homeassistant.components import bluetooth
 from homeassistant.components.repairs import RepairsFlow, RepairsFlowResult
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant
@@ -22,10 +21,10 @@ from grundfos_ble import (
 )
 
 from .config_flow import capture_lines, supported_entry_data
-from .const import CONF_CAPABILITIES, CONF_COLLECT_ONLY, PAIR_CONNECT_TIMEOUT
+from .const import CONF_CAPABILITIES, CONF_COLLECT_ONLY, OPT_ADAPTER_SOURCE, PAIR_CONNECT_TIMEOUT
 from .coordinator import GrundfosConfigEntry
 from .redact import scrub
-from .transport import BleTransport
+from .transport import BleTransport, connection_device
 
 
 class NowSupportedFlow(RepairsFlow):
@@ -69,16 +68,16 @@ class NowSupportedFlow(RepairsFlow):
     async def _async_read(self) -> dict[str, Any] | None:
         """Connect with the existing bond, read and probe; None if the pump is still unknown."""
         address: str = self._entry.data[CONF_ADDRESS]
-        device = bluetooth.async_ble_device_from_address(self.hass, address, connectable=True)
+        adapter = self._entry.options.get(OPT_ADAPTER_SOURCE)
+        device = connection_device(self.hass, address, adapter)
         if device is None:
             raise GrundfosError("no Bluetooth proxy that can connect hears the pump")
         transport = BleTransport(
             device,
             name=self._entry.title,
             connect_timeout=PAIR_CONNECT_TIMEOUT,
-            device_callback=lambda: bluetooth.async_ble_device_from_address(
-                self.hass, address, connectable=True
-            ),
+            adapter_source=adapter,
+            device_callback=lambda: connection_device(self.hass, address, adapter),
         )
         recorder = Recorder(transport)
         pump = GrundfosPump(recorder)
@@ -93,6 +92,8 @@ class NowSupportedFlow(RepairsFlow):
             probe = await pump.probe_capabilities()
         finally:
             await recorder.disconnect()
+        if adapter is not None and transport.last_source != adapter:
+            raise GrundfosError("could not verify the selected Bluetooth adapter")
         lines = capture_lines(identity, recorder)
         source = transport.last_source or "unknown"
         stored = self._entry.data.get(CONF_CAPABILITIES)

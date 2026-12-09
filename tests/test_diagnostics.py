@@ -9,6 +9,7 @@ from unittest.mock import patch
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.grundfos_ble.const import OPT_ADAPTER_SOURCE
 from custom_components.grundfos_ble.diagnostics import (
     async_get_config_entry_diagnostics,
     redact_address,
@@ -29,6 +30,9 @@ async def test_diagnostics(
     replay_transport_factory: Callable[..., Any],
 ) -> None:
     config_entry_basic.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry_basic, options={OPT_ADAPTER_SOURCE: PROXY_SOURCE}
+    )
     with patch(
         "custom_components.grundfos_ble.coordinator.BleTransport",
         side_effect=replay_transport_factory,
@@ -40,6 +44,7 @@ async def test_diagnostics(
     result = await async_get_config_entry_diagnostics(hass, config_entry_basic)
     assert result["entry"]["data"]["address"] == "**:**:**:**:12:34"
     assert result["entry"]["data"]["serial_number"] == "**REDACTED**"
+    assert result["entry"]["options"][OPT_ADAPTER_SOURCE] == "**:**:**:**:AA:01"
     assert result["bluetooth"]["last_source"] == "**:**:**:**:AA:01"
     assert PROXY_SOURCE not in str(result)
     assert "AA:BB:CC:DD:12:34" not in str(result)

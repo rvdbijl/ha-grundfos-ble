@@ -7,14 +7,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from homeassistant.exceptions import HomeAssistantError
 import pytest
 
-from custom_components.grundfos_ble.const import DOMAIN
+from custom_components.grundfos_ble.const import DOMAIN, OPT_ADAPTER_SOURCE
 from custom_components.grundfos_ble.control import OVERVIEW, PRIORITIZED, apply_setting
 from grundfos_ble import ControlMode, ObjectError
 from grundfos_ble.genibus.telegram import Telegram
 from grundfos_ble.pump import decode_operation
 from grundfos_ble.registry import alpha2go
 
-from .conftest import SERVICE_DATA_ALPHA_HWR, SERVICE_DATA_IDLE
+from .conftest import (
+    OTHER_SOURCE,
+    PROXY_SOURCE,
+    SERVICE_DATA_ALPHA_HWR,
+    SERVICE_DATA_IDLE,
+    registered_proxy,
+)
 from .test_sensor import _mock_pump
 
 SPEED = ControlMode.CONSTANT_CURVE
@@ -121,9 +127,18 @@ async def test_lost_commit_reply_does_not_repeat_either_write():
     assert len(sent(pump)) == 2
 
 
-@pytest.mark.parametrize("service_data", [SERVICE_DATA_ALPHA_HWR, SERVICE_DATA_IDLE])
-async def test_ha_controls(hass, config_entry, proxy, service_data):
+@pytest.mark.parametrize(
+    ("service_data", "adapter"),
+    [
+        (SERVICE_DATA_ALPHA_HWR, None),
+        (SERVICE_DATA_ALPHA_HWR, PROXY_SOURCE),
+        (SERVICE_DATA_IDLE, None),
+    ],
+)
+async def test_ha_controls(hass, config_entry, proxy, service_data, adapter):
     config_entry.add_to_hass(hass)
+    if adapter:
+        hass.config_entries.async_update_entry(config_entry, options={OPT_ADAPTER_SOURCE: adapter})
     transport = MagicMock(connect=AsyncMock(), disconnect=AsyncMock(), last_frames=[])
     pump = _mock_pump()
     measured = await pump.read_measurements()
@@ -158,11 +173,16 @@ async def test_ha_controls(hass, config_entry, proxy, service_data):
     entity = "select.test_pump_requested_control_mode"
     number = "number.test_pump_target_setpoint"
     with (
-        patch("custom_components.grundfos_ble.coordinator.BleTransport", return_value=transport),
+        patch(
+            "custom_components.grundfos_ble.coordinator.BleTransport", return_value=transport
+        ) as build,
         patch("custom_components.grundfos_ble.coordinator.GrundfosPump", return_value=pump),
+        registered_proxy(hass, OTHER_SOURCE, "other proxy") as other,
     ):
         assert await hass.config_entries.async_setup(config_entry.entry_id)
         await hass.async_block_till_done()
+        if adapter:
+            other.inject(service_data=service_data, rssi=-22)
         proxy.inject(service_data=service_data)
         await hass.async_block_till_done()
         pump.transport.request.assert_not_awaited()
@@ -205,6 +225,9 @@ async def test_ha_controls(hass, config_entry, proxy, service_data):
             )
             assert len(sent(pump)) == 5
             assert float(hass.states.get("sensor.test_pump_setpoint").state) == pytest.approx(2.3)
+            for call in build.call_args_list:
+                assert call.kwargs["adapter_source"] == adapter
+                assert call.args[0].details["source"] == PROXY_SOURCE
         else:
             assert hass.states.get(entity) is None
             assert hass.states.get(number) is None

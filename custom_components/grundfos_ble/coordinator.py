@@ -89,6 +89,7 @@ from .const import (
     ISSUE_UNREACHABLE,
     MAX_PAIRING_FAILURES,
     MAX_SILENT_BACKOFF,
+    OPT_ADAPTER_SOURCE,
     OPT_SCAN_INTERVAL,
     OUTAGE_ISSUE_AFTER,
     POLL_ADVERT_MAX_AGE,
@@ -98,7 +99,7 @@ from .const import (
 )
 from .control import MODES, apply_setting
 from .redact import redact_address, scrub, scrub_scanners
-from .transport import BleTransport
+from .transport import BleTransport, connection_device, last_advertisement
 
 type GrundfosConfigEntry = ConfigEntry[GrundfosCoordinator]
 
@@ -154,6 +155,10 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             connectable=True,
         )
         self.data = PumpData()
+        self.adapter_source: str | None = entry.options.get(OPT_ADAPTER_SOURCE)
+        self._adapter_advert: BluetoothServiceInfoBleak | None = None
+        if self.adapter_source is not None:
+            self._available = False
         self.setpoint_ranges: dict[int, tuple[float, float]] = {}
         self.capabilities: frozenset[str] = frozenset(entry.data.get(CONF_CAPABILITIES, ()))
         self.advertisement: Advertisement | None = None
@@ -235,6 +240,15 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
     @callback
     def _async_start(self) -> None:
         super()._async_start()
+        if self.adapter_source is not None:
+            # HA's ordinary discovery callback can suppress packets from a weaker scanner.
+            self._on_stop.append(
+                bluetooth.async_register_advertisement_callback(
+                    self.hass, self._on_adapter_advert, self.address
+                )
+            )
+            if info := last_advertisement(self.hass, self.address, self.adapter_source):
+                self._on_adapter_advert(info)
         self._cancel_tick = async_track_time_interval(self.hass, self._async_tick, POLL_TICK)
 
     @callback
@@ -263,14 +277,37 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             pass
 
     @callback
+    def _on_adapter_advert(self, info: BluetoothServiceInfoBleak) -> None:
+        if info.connectable and info.source == self.adapter_source:
+            self._adapter_advert = info
+            if (
+                not self.advertising
+                or self.advertisement is None
+                or self.advertisement.raw != info.service_data.get(GRUNDFOS_SERVICE_UUID)
+            ):
+                self._async_handle_bluetooth_event(info, BluetoothChange.ADVERTISEMENT)
+
+    @callback
+    def _connection_info(self) -> BluetoothServiceInfoBleak | None:
+        if self.adapter_source is None:
+            return bluetooth.async_last_service_info(self.hass, self.address, connectable=True)
+        if connection_device(self.hass, self.address, self.adapter_source) is None:
+            return None
+        return self._adapter_advert
+
+    @callback
     def _async_tick(self, _now: datetime) -> None:
         """Track the pump's adverts and schedule a poll when one is due.
 
         Freshness is judged on connectable adverts only: a pump heard by a passive scanner alone
         cannot be polled, so it counts as gone.
         """
-        heard = bluetooth.async_last_service_info(self.hass, self.address, connectable=False)
-        info = bluetooth.async_last_service_info(self.hass, self.address, connectable=True)
+        info = self._connection_info()
+        heard = (
+            info
+            if self.adapter_source is not None
+            else bluetooth.async_last_service_info(self.hass, self.address, connectable=False)
+        )
         now = monotonic_time_coarse()
         fresh = info is not None and now - info.time < ADVERT_STALE_SECONDS
         if heard is not None:
@@ -278,6 +315,9 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             self.source = heard.source
         if self.advertising and not fresh:
             self.advertising = False
+            if self.adapter_source is not None:
+                self._available = False
+                self._adapter_advert = None
             self._async_forget_data()
             self.async_update_listeners()
         if not fresh:
@@ -320,12 +360,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             return False
         if monotonic_time_coarse() - service_info.time > POLL_ADVERT_MAX_AGE:
             return False  # most likely just lost power; the advert check will say so
-        return (
-            bluetooth.async_ble_device_from_address(
-                self.hass, service_info.device.address, connectable=True
-            )
-            is not None
-        )
+        return connection_device(self.hass, service_info.address, self.adapter_source) is not None
 
     @callback
     def _async_forget_data(self) -> None:
@@ -347,6 +382,10 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
     def _async_handle_bluetooth_event(
         self, service_info: BluetoothServiceInfoBleak, change: BluetoothChange
     ) -> None:
+        if self.adapter_source is not None:
+            if service_info.source != self.adapter_source or not service_info.connectable:
+                return
+            self._adapter_advert = service_info
         advertisement = parse_advertisement(
             service_info.service_data.get(GRUNDFOS_SERVICE_UUID, b"")
         )
@@ -373,6 +412,8 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             return await self._poll_locked(service_info)
 
     def _poll_sources(self, service_info: BluetoothServiceInfoBleak) -> set[str]:
+        if self.adapter_source is not None:
+            return {self.adapter_source}
         return {service_info.source} | {
             path.scanner.source
             for path in bluetooth.async_scanner_devices_by_address(
@@ -393,10 +434,8 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
                     lock = self._radio_locks[source]
                     waited |= lock.locked()
                     await radios.enter_async_context(lock)
-                if waited:
-                    latest = bluetooth.async_last_service_info(
-                        self.hass, self.address, connectable=True
-                    )
+                if waited or self.adapter_source is not None:
+                    latest = self._connection_info()
                     now = monotonic_time_coarse()
                     if (
                         self._paused
@@ -450,12 +489,12 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
                 or not self.connected
             ):
                 raise HomeAssistantError("The ALPHA HWR pump is unavailable or pairing")
-            device = bluetooth.async_ble_device_from_address(
-                self.hass, self.address, connectable=True
-            )
+            device = connection_device(self.hass, self.address, self.adapter_source)
             if device is None:
                 raise HomeAssistantError("No connectable Bluetooth path to the pump")
-            transport = BleTransport(device, name=self.entry.title, max_attempts=1)
+            transport = BleTransport(
+                device, name=self.entry.title, max_attempts=1, adapter_source=self.adapter_source
+            )
             try:
                 async with asyncio.timeout(POLL_TIMEOUT):
                     await transport.connect()
@@ -480,17 +519,17 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         self, service_info: BluetoothServiceInfoBleak, *, retry: bool
     ) -> PumpData | None:
         """Run one connection; None means "try once more on a fresh link"."""
-        device = (
-            bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
-            or service_info.device
-        )
+        device = connection_device(self.hass, self.address, self.adapter_source)
+        if device is None:
+            if self.adapter_source is not None:
+                return self.data
+            device = service_info.device
         transport = BleTransport(
             device,
             name=self.entry.title,
             max_attempts=2,
-            device_callback=lambda: bluetooth.async_ble_device_from_address(
-                self.hass, self.address, connectable=True
-            ),
+            adapter_source=self.adapter_source,
+            device_callback=lambda: connection_device(self.hass, self.address, self.adapter_source),
         )
         pump = GrundfosPump(transport)
         started = time.monotonic()
@@ -528,6 +567,11 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
                 (direction, frame.hex(" ")) for direction, frame in transport.last_frames
             ]
             await transport.disconnect()
+        if self.adapter_source is not None and (
+            not self.advertising or self._connection_info() is None
+        ):
+            self._async_forget_data()
+            return self.data
         self.last_read = data.read
         self.last_poll_seconds = round(time.monotonic() - started, 2)
         self.last_poll_source = transport.last_source
@@ -730,6 +774,8 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         The transport reports the path Home Assistant chose for the attempt. Without it, the
         bonded path counts when it at least hears the pump.
         """
+        if self.adapter_source is not None:
+            return source == self.adapter_source
         paired = self.entry.data.get(CONF_PAIRED_SOURCE)
         if not paired or paired == "unknown":
             return True
@@ -753,7 +799,11 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             # Refused through a path that never held the bond: says nothing about the bond.
             self.pairing_failures = 0
             return
-        if self.good_poll_seen and self._recently_paired():
+        if (
+            self.good_poll_seen
+            and self._recently_paired()
+            and self.adapter_source in (None, self.entry.data.get(CONF_PAIRED_SOURCE))
+        ):
             # A bond that worked and was refused within minutes of pairing: the proxy forgot
             # it (ESP-IDF 5.5.6 does after one session). Re-pairing would only start the loop.
             self.forgetful_proxy = True

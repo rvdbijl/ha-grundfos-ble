@@ -22,6 +22,8 @@ CONF_CAPTURE: Final = "capture"
 """Frames recorded while pairing, in grundfos-ble's fixture format (one string per line)."""
 
 OPT_SCAN_INTERVAL: Final = "scan_interval"
+OPT_ADAPTER_SOURCE: Final = "adapter_source"
+AUTOMATIC_ADAPTER: Final = "auto"
 DEFAULT_SCAN_INTERVAL: Final = 60
 MIN_SCAN_INTERVAL: Final = 15
 MAX_SCAN_INTERVAL: Final = 600

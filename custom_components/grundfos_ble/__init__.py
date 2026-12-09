@@ -24,6 +24,7 @@ from .const import (
     ISSUE_COLLECT_ONLY,
     ISSUE_NOW_SUPPORTED,
     NEW_PUMP_URL,
+    OPT_ADAPTER_SOURCE,
 )
 from .control import MODES
 from .coordinator import GrundfosConfigEntry, GrundfosCoordinator
@@ -66,7 +67,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: GrundfosConfigEntry) -> 
         return True
     # A link left open by an earlier run (a restart mid-poll on a local adapter) would hold the
     # pump's one client slot and fail every poll; yalexs_ble guards against the same.
-    await close_stale_connections_by_address(entry.data[CONF_ADDRESS])
+    # The address-wide BlueZ cleanup can disconnect the pump on an unrelated adapter.
+    if entry.options.get(OPT_ADAPTER_SOURCE) is None:
+        await close_stale_connections_by_address(entry.data[CONF_ADDRESS])
     await er.async_migrate_entries(hass, entry.entry_id, _migrate_unique_id)
     coordinator = GrundfosCoordinator(hass, _LOGGER, entry)
     entry.runtime_data = coordinator
