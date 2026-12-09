@@ -6,6 +6,12 @@ Notable changes, newest first. The format follows
 
 ## [Unreleased]
 
+### RW fork 0.3.1b8
+
+- Keep retrying a pump on its selected adapter through short runs of Bluetooth authentication
+  refusals. A power interruption or connection timeout clears the refusal count. Diagnostics show
+  the current retry interval, and an encrypted connection clears the pairing prompt.
+
 ### RW fork 0.3.1b7
 
 - Select a Bluetooth adapter per pump for pairing, polling and controls. A pump assigned to an offline adapter becomes unavailable and resumes polling when that adapter returns.

@@ -167,6 +167,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         self.poll_count = 0
         self.consecutive_failures = 0
         self.pairing_failures = 0
+        self._refusals_since: float | None = None
         self.reauth_raised = False
         self.advertising = False
         self.last_error: str | None = None
@@ -211,6 +212,13 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
     def scan_interval(self) -> int:
         """Seconds between polls, from the options flow."""
         return int(self.entry.options.get(OPT_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
+
+    @property
+    def poll_interval(self) -> int:
+        """Seconds between attempts given the current evidence about the secure link."""
+        if self.reauth_raised and self._refusals_warrant_reauth():
+            return max(self.scan_interval, REAUTH_BACKOFF)
+        return self.scan_interval
 
     @property
     def poll_ok(self) -> bool:
@@ -355,8 +363,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             return False
         if monotonic_time_coarse() < self._button_window_until:
             return False  # someone is pairing; a poll now could take the window from them
-        interval = REAUTH_BACKOFF if self.reauth_raised else self.scan_interval
-        if seconds_since_last_poll is not None and seconds_since_last_poll < interval:
+        if seconds_since_last_poll is not None and seconds_since_last_poll < self.poll_interval:
             return False
         if monotonic_time_coarse() - service_info.time > POLL_ADVERT_MAX_AGE:
             return False  # most likely just lost power; the advert check will say so
@@ -371,6 +378,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         self.data = PumpData()
         self.consecutive_failures = 0
         self._failing_since = None
+        self._reset_pairing_evidence()
 
     @callback
     def _async_handle_unavailable(self, service_info: BluetoothServiceInfoBleak) -> None:
@@ -535,6 +543,12 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         started = time.monotonic()
         try:
             await transport.connect()
+            # connect() has already encrypted the link and subscribed to pump replies.
+            # A failure in a subsequent meter read must not leave a pairing repair open.
+            self._reset_pairing_evidence()
+            if self.reauth_raised or not self.good_poll_seen:
+                # An entry reload can leave HA's repair flow open from the last coordinator.
+                self._close_open_reauth()
             self.logger.debug(
                 "%s: connected via %s in %.2f s",
                 self.entry.title,
@@ -553,13 +567,13 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             self._record_failure(err)
             return self.data
         except (GrundfosError, BleakError, TimeoutError) as err:
+            self._reset_pairing_evidence()
             if retry and isinstance(err, (RequestTimeout, ConnectionLost)):
                 self.logger.debug("%s: retrying after %s", self.entry.title, scrub(str(err)))
                 return None
             # Only a refusal at the encryption step counts against the bond. A link that
             # comes up and then goes silent or drops is the radio, and must not ask the
             # user to re-pair: a later poll on the same bond usually works again.
-            self._reset_pairing_evidence()
             self._record_failure(err)
             return self.data
         finally:
@@ -790,6 +804,19 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
 
     def _reset_pairing_evidence(self) -> None:
         self.pairing_failures = 0
+        self._refusals_since = None
+
+    def _refusals_warrant_reauth(self) -> bool:
+        if self.pairing_failures < MAX_PAIRING_FAILURES:
+            return False
+        if self.adapter_source is None:
+            return True
+        # A dedicated radio can report several refusals and later reuse the same bond.
+        # Give it the ordinary outage window on this power-up before asking for a button.
+        return (
+            self._refusals_since is not None
+            and time.monotonic() - self._refusals_since >= OUTAGE_ISSUE_AFTER
+        )
 
     def _note_refusal(self, err: PairingRequired, source: str | None) -> None:
         self._record_failure(err)
@@ -797,7 +824,12 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             return  # the repair issue says what to do; re-pairing alone would loop
         if not self._attempt_used_bonded_path(source):
             # Refused through a path that never held the bond: says nothing about the bond.
-            self.pairing_failures = 0
+            self._reset_pairing_evidence()
+            return
+        if self._refusals_since is None:
+            self._refusals_since = time.monotonic()
+        self.pairing_failures += 1
+        if not self._refusals_warrant_reauth():
             return
         if (
             self.good_poll_seen
@@ -807,12 +839,10 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             # A bond that worked and was refused within minutes of pairing: the proxy forgot
             # it (ESP-IDF 5.5.6 does after one session). Re-pairing would only start the loop.
             self.forgetful_proxy = True
-            self.pairing_failures = 0
+            self._reset_pairing_evidence()
             self._raise_issue(ISSUE_PROXY_FORGETS_BOND, {"proxy": self._scanner_name(source)})
             return
-        self.pairing_failures += 1
-        if self.pairing_failures >= MAX_PAIRING_FAILURES:
-            self._raise_reauth(str(err))
+        self._raise_reauth(str(err))
 
     def _recently_paired(self) -> bool:
         paired_at = dt_util.parse_datetime(str(self.entry.data.get(CONF_PAIRED_AT) or ""))
@@ -852,7 +882,7 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         self.entry.async_start_reauth(self.hass)
 
     def _close_open_reauth(self) -> None:
-        """Close the repair after a good poll: re-pairing now would only move the bond."""
+        """Close the repair once the pump accepts an encrypted connection."""
         self.reauth_raised = False
         flows = self.hass.config_entries.flow.async_progress_by_handler(
             DOMAIN, match_context={"source": SOURCE_REAUTH, "entry_id": self.entry.entry_id}
@@ -895,6 +925,3 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             self._clear_issues()  # also those left from before a restart
         self.good_poll_seen = True
         self.forgetful_proxy = False
-        self._reset_pairing_evidence()
-        if self.reauth_raised:
-            self._close_open_reauth()

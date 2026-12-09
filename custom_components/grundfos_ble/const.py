@@ -39,9 +39,9 @@ CAPTURE_TIMEOUT: Final = 60.0
 """Most seconds spent recording an unsupported pump while pairing; what was recorded is kept."""
 
 MAX_PAIRING_FAILURES: Final = 3
-"""Consecutive polls refused at the encryption step before a re-pairing flow is raised."""
+"""Minimum consecutive encryption refusals for a pairing repair."""
 REAUTH_BACKOFF: Final = 600
-"""Seconds between polls while re-pairing is outstanding, so a recovery is still noticed."""
+"""Minimum interval while a pairing repair and its refusal evidence both remain current."""
 ADVERT_STALE_SECONDS: Final = 40.0
 """With no advertisement for this long the pump is treated as gone (it advertises every ~8 s)."""
 RETRY_PAUSE: Final = 0.25

@@ -31,6 +31,8 @@ from custom_components.grundfos_ble.const import (
     MAX_PAIRING_FAILURES,
     OPT_ADAPTER_SOURCE,
     OPT_SCAN_INTERVAL,
+    OUTAGE_ISSUE_AFTER,
+    REAUTH_BACKOFF,
     RETRY_PAUSE,
 )
 from grundfos_ble import ConnectionLost, GrundfosConnectionError, PairingRequired, RequestTimeout
@@ -38,6 +40,7 @@ from grundfos_ble import ConnectionLost, GrundfosConnectionError, PairingRequire
 from .conftest import (
     ENTRY_DATA,
     OTHER_SOURCE,
+    PROXY_SOURCE,
     PUMP_ADDRESS,
     PUMP_NAME,
     SERVICE_DATA_BUTTON,
@@ -459,6 +462,95 @@ async def test_refusals_through_a_proxy_without_the_bond_raise_no_repair(
         await hass.async_block_till_done()
     assert coordinator.pairing_failures == 0
     assert _reauth_flows(hass) == []
+
+
+async def test_pinned_pump_recovers_after_refusals_without_pairing(
+    hass: HomeAssistant, proxy: FakeProxyScanner, replay_transport_factory: Callable[..., Any]
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=PUMP_NAME,
+        unique_id=PUMP_ADDRESS,
+        data={**ENTRY_DATA, "capabilities": []},
+        options={OPT_ADAPTER_SOURCE: PROXY_SOURCE},
+    )
+    with patch(COORDINATOR_TRANSPORT, side_effect=_failing(PairingRequired("refused", 82))):
+        coordinator = await _loaded(hass, entry, proxy)
+        for _ in range(MAX_PAIRING_FAILURES):
+            await coordinator._async_poll()
+    assert coordinator.pairing_failures >= MAX_PAIRING_FAILURES
+    assert coordinator.poll_interval == coordinator.scan_interval
+    assert not _reauth_flows(hass)
+    assert not coordinator.connected
+
+    attempts = iter([ConnectionLost("lost subscription"), PairingRequired("refused", 82)])
+    with patch(
+        COORDINATOR_TRANSPORT, side_effect=lambda *_a, **_k: _FailingTransport(next(attempts))
+    ):
+        await coordinator._async_poll()
+    assert coordinator.pairing_failures == 1
+
+    # A thermostat outage ends this refusal streak, even if the same pump advertises again.
+    coordinator._async_forget_data()
+    assert coordinator.pairing_failures == 0
+    assert coordinator._refusals_since is None
+    with patch(COORDINATOR_TRANSPORT, side_effect=replay_transport_factory):
+        await coordinator._async_poll()
+    assert coordinator.connected
+    assert coordinator.last_poll_source == PROXY_SOURCE
+
+
+async def test_confirmed_refusals_back_off_only_while_the_evidence_persists(
+    hass: HomeAssistant, proxy: FakeProxyScanner
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=PUMP_NAME,
+        unique_id=PUMP_ADDRESS,
+        data={**ENTRY_DATA, "capabilities": []},
+        options={OPT_ADAPTER_SOURCE: PROXY_SOURCE},
+    )
+    with patch(COORDINATOR_TRANSPORT, side_effect=_failing(PairingRequired("refused", 82))):
+        coordinator = await _loaded(hass, entry, proxy)
+        assert coordinator._refusals_since is not None
+        coordinator._refusals_since -= OUTAGE_ISSUE_AFTER + 1
+        for _ in range(MAX_PAIRING_FAILURES):
+            await coordinator._async_poll()
+        await hass.async_block_till_done()
+    assert len(_reauth_flows(hass)) == 1
+    assert coordinator.poll_interval == REAUTH_BACKOFF
+
+    with patch(COORDINATOR_TRANSPORT, side_effect=_failing(GrundfosConnectionError("timeout"))):
+        await coordinator._async_poll()
+    assert coordinator.pairing_failures == 0
+    assert coordinator.poll_interval == coordinator.scan_interval
+    assert len(_reauth_flows(hass)) == 1
+
+    # Encryption and notification setup succeed, then reading the meter loses the link.
+    with patch(COORDINATOR_TRANSPORT, side_effect=lambda *_a, **_k: _DroppingTransport([])):
+        await coordinator._async_poll()
+        await hass.async_block_till_done()
+    assert not coordinator.connected
+    assert not coordinator.reauth_raised
+    assert not _reauth_flows(hass)
+
+
+async def test_first_secure_link_after_reload_closes_existing_repair(
+    hass: HomeAssistant, config_entry_basic: MockConfigEntry, proxy: FakeProxyScanner
+) -> None:
+    with patch(COORDINATOR_TRANSPORT, side_effect=_failing(PairingRequired("refused", 82))):
+        coordinator = await _loaded(hass, config_entry_basic, proxy)
+        for _ in range(MAX_PAIRING_FAILURES):
+            await coordinator._async_poll()
+        await hass.async_block_till_done()
+    assert len(_reauth_flows(hass)) == 1
+    with patch(COORDINATOR_TRANSPORT, side_effect=lambda *_a, **_k: _DroppingTransport([])):
+        assert await hass.config_entries.async_reload(config_entry_basic.entry_id)
+        proxy.inject()
+        await hass.async_block_till_done()
+        await config_entry_basic.runtime_data._async_poll()
+    assert not _reauth_flows(hass)
+    assert not config_entry_basic.runtime_data.connected
 
 
 async def test_other_failures_reset_the_refusal_count(
