@@ -1,5 +1,6 @@
 """ALPHA HWR control requests exercised without a radio."""
 
+import asyncio
 import struct
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,7 +10,7 @@ import pytest
 
 from custom_components.grundfos_ble.const import DOMAIN, OPT_ADAPTER_SOURCE
 from custom_components.grundfos_ble.control import OVERVIEW, PRIORITIZED, apply_setting
-from grundfos_ble import ControlMode, ObjectError
+from grundfos_ble import ConnectionLost, ControlMode, ObjectError, RequestTimeout
 from grundfos_ble.genibus.telegram import Telegram
 from grundfos_ble.pump import decode_operation
 from grundfos_ble.registry import alpha2go
@@ -141,6 +142,8 @@ async def test_ha_controls(hass, config_entry, proxy, service_data, adapter):
         hass.config_entries.async_update_entry(config_entry, options={OPT_ADAPTER_SOURCE: adapter})
     transport = MagicMock(connect=AsyncMock(), disconnect=AsyncMock(), last_frames=[])
     pump = _mock_pump()
+    pump.read_identity = AsyncMock(return_value=SimpleNamespace(family=52, type=7))
+    pump.read_string = AsyncMock(return_value=config_entry.data["serial_number"])
     measured = await pump.read_measurements()
     state = operation(PRESSURE, 24510, run=0)
 
@@ -231,4 +234,138 @@ async def test_ha_controls(hass, config_entry, proxy, service_data, adapter):
         else:
             assert hass.states.get(entity) is None
             assert hass.states.get(number) is None
+        assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+@pytest.mark.parametrize(
+    "failure", ["connect", "identity_read", "wrong_family", "wrong_serial", "preflight",
+                "first_set", "commit", "readback", "cancel", "success"]
+)
+async def test_write_safety_real_entrypoint(hass, config_entry, proxy, failure):
+    """Exercise actual coordinator/HA service with only a mocked BLE transport."""
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry, options={OPT_ADAPTER_SOURCE: PROXY_SOURCE}
+    )
+    transport = MagicMock(connect=AsyncMock(), disconnect=AsyncMock(), last_frames=[])
+    pump = _mock_pump()
+    pump.read_identity = AsyncMock(return_value=SimpleNamespace(family=52, type=7))
+    pump.read_string = AsyncMock(return_value=config_entry.data["serial_number"])
+    measured = await pump.read_measurements()
+    state = operation(PRESSURE, 24510.0, run=0)
+    entered = asyncio.Event()
+
+    async def get_object(spec):
+        if spec == PRIORITIZED:
+            return SimpleNamespace(data=state)
+        if spec == OVERVIEW:
+            return SimpleNamespace(data=SCHEDULE)
+        if spec.ref == alpha2go.PROCESS_VALUES.ref:
+            return SimpleNamespace(data=measured.raw_process_values)
+        assert spec.ref == alpha2go.MOTOR_STATE.ref
+        return SimpleNamespace(data=measured.raw_motor_state, header=SimpleNamespace(version=2))
+
+    async def request(telegram, *, expect):
+        nonlocal state
+        data = telegram.apdu.data
+        if data[:3] == bytes.fromhex("560006"):
+            state = bytes([1]) + data[-6:]
+            if failure == "first_set":
+                raise RequestTimeout("first SET acknowledgement lost")
+            if failure == "cancel":
+                entered.set()
+                await asyncio.Future()
+        if data[:3] == bytes.fromhex("540001") and failure == "commit":
+            raise ConnectionLost("commit lost")
+        assert expect(ACK)
+        return ACK
+
+    pump.get_object = AsyncMock(side_effect=get_object)
+    pump.read_factory_limits = AsyncMock(return_value=SimpleNamespace(min=0, max=40000))
+    pump.read_operation = AsyncMock(side_effect=lambda: decode_operation(state))
+    pump.transport.request = AsyncMock(side_effect=request)
+    entity = "select.test_pump_requested_control_mode"
+
+    with (
+        patch("custom_components.grundfos_ble.coordinator.BleTransport", return_value=transport),
+        patch("custom_components.grundfos_ble.coordinator.GrundfosPump", return_value=pump),
+    ):
+        assert await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+        proxy.inject(service_data=SERVICE_DATA_ALPHA_HWR)
+        await hass.async_block_till_done()
+        c = config_entry.runtime_data
+        assert c.data.operation is not None
+        assert c.write_requests == 0
+        pump.transport.request.assert_not_awaited()
+        transport.connect.reset_mock()
+        if failure == "connect":
+            transport.connect.side_effect = [ConnectionLost("setup failed"), None]
+        elif failure == "identity_read":
+            pump.read_identity.side_effect = [
+                RequestTimeout("identity read lost"), SimpleNamespace(family=52, type=7)
+            ]
+        elif failure == "wrong_family":
+            pump.read_identity.return_value = SimpleNamespace(family=52, type=6)
+        elif failure == "wrong_serial":
+            pump.read_string.return_value = "other"
+        elif failure == "preflight":
+            pump.read_factory_limits.side_effect = [
+                RequestTimeout("preflight lost"), SimpleNamespace(min=0, max=40000)
+            ]
+        elif failure == "readback":
+            pump.read_operation.side_effect = RequestTimeout("realised read lost")
+
+        async def command():
+            await hass.services.async_call(
+                DOMAIN, "set_setpoint",
+                {"entity_id": entity, "mode": "constant_pressure", "value": 2.1},
+                blocking=True,
+            )
+
+        if failure == "cancel":
+            task = asyncio.create_task(c.async_change_setting(PRESSURE, 2.1))
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif failure in {"wrong_family", "wrong_serial", "first_set", "commit", "readback"}:
+            with pytest.raises(HomeAssistantError):
+                await command()
+        else:
+            await command()
+
+        if failure in {"wrong_family", "wrong_serial"}:
+            assert c.write_not_sent == 1
+            assert not c.must_read_before_write
+            assert pump.transport.request.await_count == 0
+            assert transport.connect.await_count == 1
+        elif failure in {"first_set", "commit", "readback", "cancel"}:
+            count = 1 if failure in {"first_set", "cancel"} else 2
+            assert pump.transport.request.await_count == count
+            assert transport.connect.await_count == 1
+            assert c.must_read_before_write
+            assert c.write_uncertain == 1
+            assert c.data.operation is None
+            with pytest.raises(HomeAssistantError, match="wait for a fresh reading"):
+                await c.async_change_setting(PRESSURE, 2.1)
+            assert pump.transport.request.await_count == count
+            assert c.write_blocked == 1
+            # An unsuccessful/partial normal poll cannot release the guard.
+            pump.read_operation.side_effect = RequestTimeout("still no operation")
+            info = c._connection_info()
+            assert info is not None
+            await c._async_poll_pump(info)
+            assert c.must_read_before_write
+            pump.read_operation.side_effect = lambda: decode_operation(state)
+            c._skip_until.clear()
+            data = await c._async_poll_pump(info)
+            assert data.operation is not None
+            assert not c.must_read_before_write
+        else:
+            assert c.write_confirmed == 1
+            assert not c.must_read_before_write
+            assert pump.transport.request.await_count == 2
+            assert transport.connect.await_count == (1 if failure == "success" else 2)
+            assert c.write_retries == (0 if failure == "success" else 1)
         assert await hass.config_entries.async_unload(config_entry.entry_id)

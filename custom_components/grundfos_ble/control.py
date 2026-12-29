@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import replace
 import math
 
@@ -66,7 +67,8 @@ async def _schedule(pump: GrundfosPump) -> bytes:
 
 
 async def apply_setting(
-    pump: GrundfosPump, mode: ControlMode, value: float | None
+    pump: GrundfosPump, mode: ControlMode, value: float | None,
+    *, before_write: Callable[[], None] | None = None,
 ) -> tuple[OperationState, FactoryLimits]:
     """Change one setting and confirm it on the pump; never repeat a SET on timeout."""
     if mode not in MODES.values():
@@ -80,9 +82,16 @@ async def apply_setting(
         raise ServiceValidationError(
             "Changing settings requires the pump to be under local control"
         )
+    # Mark a SET as possibly dispatched immediately BEFORE entering the transport.
+    # Validation and pure reads above this boundary can safely fail without a write.
+    async def write(spec: ObjectSpec, data: bytes) -> None:
+        if before_write is not None:
+            before_write()
+        await _write(pump, spec, data)
+
     wire = None
     if value is None:
-        await _write(pump, alpha2go.CONTROL_MODE_REQUEST, encode_control_mode_request(mode))
+        await write(alpha2go.CONTROL_MODE_REQUEST, encode_control_mode_request(mode))
     else:
         if before.control_mode != mode:
             raise ServiceValidationError("Select the requested mode before setting its target")
@@ -105,8 +114,8 @@ async def apply_setting(
         # Check it before writing, then commit the latest complete structure.
         await _schedule(pump)
         payload = bytes((0, before.operation_mode, mode)) + objects.encode_f32(wire)
-        await _write(pump, alpha2go.LOCAL_REQUEST, payload)
-        await _write(pump, OVERVIEW, await _schedule(pump))
+        await write(alpha2go.LOCAL_REQUEST, payload)
+        await write(OVERVIEW, await _schedule(pump))
 
     for delay in (0.2, 0.5, 1.0):
         await asyncio.sleep(delay)

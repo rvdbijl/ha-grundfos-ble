@@ -59,7 +59,7 @@ from grundfos_ble import (
 from grundfos_ble.exceptions import ObjectVersionError
 from grundfos_ble.genibus.objects import read_f32
 from grundfos_ble.pump import decode_measurements
-from grundfos_ble.registry.alpha2go import MOTOR_STATE, PROCESS_VALUES, setpoint_display
+from grundfos_ble.registry.alpha2go import MOTOR_STATE, PROCESS_VALUES, StringId, setpoint_display
 
 from .const import (
     ADVERT_STALE_SECONDS,
@@ -165,6 +165,15 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
         self.rssi: int | None = None
         self.source: str | None = None
         self.poll_count = 0
+        # Diagnostics are local counters only; never store a command payload or serial.
+        self.write_requests = 0
+        self.write_confirmed = 0
+        self.write_not_sent = 0
+        self.write_uncertain = 0
+        self.write_blocked = 0
+        self.write_retries = 0
+        self.must_read_before_write = False
+        self.last_write_outcome: str | None = None
         self.consecutive_failures = 0
         self.pairing_failures = 0
         self.reauth_raised = False
@@ -476,9 +485,24 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             self._poll_task = None
             self._idle.set()
 
+    async def _verify_write_identity(self, pump: GrundfosPump) -> None:
+        """Require the connected pump to match the HWR family and paired serial, if known."""
+        identity = await pump.read_identity(strings=False)
+        if (identity.family, identity.type) != (52, 7):
+            raise ServiceValidationError("The connected pump does not match the ALPHA HWR")
+        serial = self.entry.data.get(CONF_SERIAL_NUMBER)
+        if serial and await pump.read_string(StringId.SERIAL_NUMBER) != serial:
+            raise ServiceValidationError("The connected pump does not match the paired serial")
+
     async def async_change_setting(self, mode: ControlMode, value: float | None = None) -> None:
-        """Write once on explicit HA command, with bounded pre-write BLE recovery."""
+        """Send only an explicit command; never repeat any possibly dispatched SET."""
         async with self._connection_lock:
+            self.write_requests += 1
+            if self.must_read_before_write:
+                self.write_blocked += 1
+                raise ServiceValidationError(
+                    "A previous pump change may have been accepted; wait for a fresh reading"
+                )
             adv = self.advertisement
             if (
                 self.entry.state != ConfigEntryState.LOADED
@@ -487,16 +511,30 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
                 or (adv.family, adv.type) != (52, 7)
                 or monotonic_time_coarse() < self._button_window_until
                 or not self.connected
+                or self.data.operation is None
             ):
+                self.write_not_sent += 1
+                self.last_write_outcome = "not_sent"
                 raise HomeAssistantError("The ALPHA HWR pump is unavailable or pairing")
+
+            possibly_sent = False
+            confirmed = False
+
+            def before_write() -> None:
+                nonlocal possibly_sent
+                # The transport could accept the SET and lose its acknowledgement.
+                possibly_sent = True
+                self.must_read_before_write = True
+
             try:
                 async with asyncio.timeout(POLL_TIMEOUT):
-                    # Acquire the same radio reservation as polling. Release it before a
-                    # fresh connection attempt, so every possible fallback path is reserved.
+                    # Reserve precisely the same radio paths as our existing polls.
                     for attempt in range(2):
                         info = self._connection_info()
                         if info is None:
-                            raise HomeAssistantError("No connectable Bluetooth path to the pump")
+                            raise HomeAssistantError(  # noqa: TRY301
+                                "No connectable Bluetooth path to the pump"
+                            )
                         async with self._reserve_poll_radios(info) as latest:
                             if (
                                 latest is None
@@ -506,10 +544,14 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
                                 or monotonic_time_coarse() < self._button_window_until
                                 or not self.connected
                             ):
-                                raise HomeAssistantError("The ALPHA HWR pump is unavailable or pairing")
+                                raise HomeAssistantError(  # noqa: TRY301
+                                    "The ALPHA HWR pump is unavailable or pairing"
+                                )
                             device = connection_device(self.hass, self.address, self.adapter_source)
                             if device is None:
-                                raise HomeAssistantError("No connectable Bluetooth path to the pump")
+                                raise HomeAssistantError(  # noqa: TRY301
+                                    "No connectable Bluetooth path to the pump"
+                                )
                             transport = BleTransport(
                                 device, name=self.entry.title, max_attempts=1,
                                 adapter_source=self.adapter_source,
@@ -517,34 +559,69 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
                             try:
                                 try:
                                     await transport.connect()
-                                except ConnectionLost:
-                                    if attempt:
-                                        raise
-                                    # This is strictly before any application SET request.
-                                    # A lost notification subscription needs a fresh link.
-                                    self.logger.debug("%s: pre-write BLE link lost; retrying once", self.entry.title)
-                                else:
                                     pump = GrundfosPump(transport)
-                                    # Never retry this sequence or its confirmation reads.
-                                    # A timed-out SET may have been accepted by the pump.
-                                    _, limits = await apply_setting(pump, mode, value)
+                                    await self._verify_write_identity(pump)
+                                    actual, limits = await apply_setting(
+                                        pump, mode, value, before_write=before_write
+                                    )
+                                    # apply_setting confirms the prioritised request; also
+                                    # refresh the realised operation before permitting another SET.
+                                    operation = await pump.read_operation()
+                                    if operation.control_mode != actual.control_mode or (
+                                        value is not None and (
+                                            operation.setpoint is None
+                                            or actual.setpoint is None
+                                            or not math.isclose(
+                                                operation.setpoint, actual.setpoint, rel_tol=1e-5
+                                            )
+                                        )
+                                    ):
+                                        raise HomeAssistantError(
+                                            "Pump did not confirm the realised operation"
+                                        )
                                     self._cache_setpoint_range(mode, limits)
-                                    self.data.operation = await pump.read_operation()
+                                    self.data.operation = operation
                                     self.data.read |= {CAP_OPERATION}
+                                except (ConnectionLost, RequestTimeout):
+                                    # Retry only a known pre-SET link/read failure, once.
+                                    # Even a lost acknowledgement or subsequent read must not retry.
+                                    if possibly_sent or attempt:
+                                        raise
+                                    self.write_retries += 1
+                                    self.logger.debug(
+                                        "%s: pre-write BLE link/read lost; retrying once",
+                                        self.entry.title,
+                                    )
+                                else:
+                                    confirmed = True
                                     return
                             finally:
                                 await transport.disconnect()
-                        # Allow the old BLE session to clear before reserving a fresh link.
                         await asyncio.sleep(1.0)
             except ServiceValidationError:
                 raise
             except HomeAssistantError:
-                self.data.operation = None
                 raise
             except (GrundfosError, BleakError, TimeoutError) as err:
-                self.data.operation = None
                 raise HomeAssistantError(f"Could not confirm pump setting: {err}") from err
             finally:
+                if confirmed:
+                    self.must_read_before_write = False
+                    self.write_confirmed += 1
+                    self.last_write_outcome = "confirmed" if possibly_sent else "unchanged"
+                elif possibly_sent:
+                    self.write_uncertain += 1
+                    self.last_write_outcome = "uncertain"
+                    self.data.operation = None
+                    self.data.read -= {CAP_OPERATION}
+                    # Give the next ordinary poll a chance to re-establish actual state,
+                    # including if a command was cancelled or optional reads were backed off.
+                    self._skip_until.pop(CAP_OPERATION, None)
+                    self._silent.pop(CAP_OPERATION, None)
+                    self._last_poll = None
+                else:
+                    self.write_not_sent += 1
+                    self.last_write_outcome = "not_sent"
                 self.async_update_listeners()
 
     async def _async_attempt(
@@ -615,6 +692,13 @@ class GrundfosCoordinator(ActiveBluetoothDataUpdateCoordinator[PumpData]):
             ", ".join(sorted(data.read)) or "measurements only",
         )
         self._record_success()
+        if (
+            self.must_read_before_write
+            and data.operation is not None
+            and CAP_OPERATION in data.read
+        ):
+            self.must_read_before_write = False
+            self.logger.info("%s: fresh operation read; settings available again", self.entry.title)
         return data
 
     async def _read_measurements(self, pump: GrundfosPump) -> Measurements:

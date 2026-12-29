@@ -6,6 +6,18 @@ Notable changes, newest first. The format follows
 
 ## [Unreleased]
 
+### RW fork 0.3.1b8
+
+- Selectively adapt the upstream 0.7.0 write-safety approach for ALPHA HWR: check connected
+  hardware family/type and, when already known, the paired serial before a SET.
+- Retry only a definite pre-SET connection/read failure, at most once, with the existing
+  per-pump adapter selection and shared radio reservation intact.
+- After any potentially sent SET that cannot be confirmed, invalidate the operation reading
+  and block new commands until a successful normal poll reads the operation again.
+- Add write outcome/retry counters to local diagnostics. Do not change entity or service IDs,
+  protocol-v2 decoding, factory bounds, stopped-state preservation, or dependency pins.
+- Retain the HWR-specific control sequence; upstream still only enables ALPHA2 GO writes.
+
 ### RW fork 0.3.1b7
 
 - Select a Bluetooth adapter per pump for pairing, polling and controls. A pump assigned to an offline adapter becomes unavailable and resumes polling when that adapter returns.
